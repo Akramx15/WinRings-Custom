@@ -400,30 +400,27 @@ namespace winrings
         };
     }
 
-    /// Returns true iff the requested work area rect lies inside the monitor rect,
-    /// spans at least half the monitor width and height, and has at least one edge strictly inset.
-    inline constexpr bool ShouldOverrideWorkAreaToFullMonitor(
-        int monL, int monT, int monR, int monB,
-        int reqL, int reqT, int reqR, int reqB) noexcept
+    /// Computes the next debounce timer delay (in ms) for coalescing maximized-window
+    /// refits across a wake / SPI_SETWORKAREA storm without starving indefinitely.
+    /// Returns 0 when maxWaitMs from pendingSinceTick has been reached (flush immediately),
+    /// otherwise returns a clamped delay in [1, quietDelayMs].
+    inline constexpr unsigned int ComputeDebouncedRefitDelayMs(
+        unsigned long long nowTick,
+        unsigned long long pendingSinceTick,
+        unsigned int quietDelayMs,
+        unsigned int maxWaitMs) noexcept
     {
-        const int monW = monR - monL;
-        const int monH = monB - monT;
-        if (monW <= 0 || monH <= 0)
-            return false;
-
-        const int reqW = reqR - reqL;
-        const int reqH = reqB - reqT;
-        if (reqW <= 0 || reqH <= 0)
-            return false;
-
-        const bool contained = (reqL >= monL) && (reqT >= monT) && (reqR <= monR) && (reqB <= monB);
-        if (!contained)
-            return false;
-
-        if (reqW < monW / 2 || reqH < monH / 2)
-            return false;
-
-        return (reqL > monL) || (reqT > monT) || (reqR < monR) || (reqB < monB);
+        if (quietDelayMs == 0u)
+            return 0u;
+        if (pendingSinceTick == 0ull || nowTick <= pendingSinceTick || maxWaitMs == 0u)
+            return quietDelayMs;
+        const unsigned long long elapsed = nowTick - pendingSinceTick;
+        if (elapsed >= static_cast<unsigned long long>(maxWaitMs))
+            return 0u;
+        const unsigned long long remaining = static_cast<unsigned long long>(maxWaitMs) - elapsed;
+        return (remaining < static_cast<unsigned long long>(quietDelayMs))
+            ? static_cast<unsigned int>(remaining)
+            : quietDelayMs;
     }
 
     /// Returns true when a fullscreen/borderless/topmost window covers the monitor and must not

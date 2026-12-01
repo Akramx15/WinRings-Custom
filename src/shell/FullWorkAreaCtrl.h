@@ -44,6 +44,8 @@ namespace winrings
         bool AnyMonitorNeedsFix() const;
         bool AnyMaximizedWindowNeedsRefit() const;
         bool DoesCenteredPillNeedUpdate() const;
+        bool RestoreFullWorkAreaOnly();
+        void ScheduleRefitMaximized(UINT quietDelayMs = 140u);
         void ApplyFullWorkArea(bool forceRefitMaximized = false);
         void RefitPushedMaximizedWindows();
         void RestoreDefaultWorkArea();
@@ -80,6 +82,7 @@ namespace winrings
         bool m_refittingWindows = false;
         ULONGLONG m_workBurstStart = 0;
         DWORD m_workBurstCount = 0;
+        ULONGLONG m_refitPendingSince = 0;
 
         HWND m_hTray = nullptr;
         HWINEVENTHOOK m_hTrayHook = nullptr;

@@ -2,10 +2,7 @@
 
 #include <dwmapi.h>
 #include <algorithm>
-#include <atomic>
 #include <cstring>
-#include <mutex>
-#include <vector>
 
 #include "../shared/ElevationUtil.h"
 #include "../shared/SlotMatching.h"
@@ -23,248 +20,13 @@ namespace winrings
         constexpr UINT_PTR kTimerWorkArea = 41;
         constexpr UINT_PTR kTimerTray = 42;
         constexpr UINT_PTR kTimerVerify = 43;
+        constexpr UINT_PTR kTimerRefit = 44;
+
+        constexpr UINT kRefitQuietDelayMs = 140u;
+        constexpr UINT kRefitMaxWaitMs = 450u;
 
         constexpr int kHkToggleHide = 4101;
         constexpr int kHkToggleCenter = 4102;
-
-        using SystemParametersInfoWFn = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT);
-
-        struct PatchedSpiSlot
-        {
-            volatile ULONG_PTR* slotAddr = nullptr;
-            ULONG_PTR origFunc = 0;
-        };
-
-        std::atomic<bool> g_spiHookActive{ false };
-        std::atomic<bool> g_spiBypass{ false };
-        std::atomic<int> g_spiInFlight{ 0 };
-        std::atomic<SystemParametersInfoWFn> g_origSpi{ nullptr };
-        std::atomic<ULONGLONG> g_lastSpiLogTick{ 0 };
-        std::mutex g_spiHookMutex;
-        std::vector<PatchedSpiSlot> g_patchedSpiSlots;
-        HMODULE g_hookedExplorerMod = nullptr;
-        HMODULE g_hookedTaskbarMod = nullptr;
-
-        struct ScopedSpiInFlight
-        {
-            ScopedSpiInFlight() noexcept { g_spiInFlight.fetch_add(1, std::memory_order_acq_rel); }
-            ~ScopedSpiInFlight() { g_spiInFlight.fetch_sub(1, std::memory_order_acq_rel); }
-        };
-
-        struct ScopedSpiBypass
-        {
-            bool prev = false;
-            ScopedSpiBypass() noexcept : prev(g_spiBypass.exchange(true, std::memory_order_acq_rel)) {}
-            ~ScopedSpiBypass() { g_spiBypass.store(prev, std::memory_order_release); }
-        };
-
-        BOOL WINAPI Hooked_SystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni)
-        {
-            ScopedSpiInFlight guard;
-            SystemParametersInfoWFn orig = g_origSpi.load(std::memory_order_acquire);
-            if (!orig)
-                orig = &::SystemParametersInfoW;
-
-            if (g_spiHookActive.load(std::memory_order_acquire) &&
-                !g_spiBypass.load(std::memory_order_acquire) &&
-                uiAction == SPI_SETWORKAREA &&
-                pvParam != nullptr)
-            {
-                RECT req{};
-                std::memcpy(&req, pvParam, sizeof(req));
-                HMONITOR hMon = MonitorFromRect(&req, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO mi{ sizeof(mi) };
-                if (hMon && GetMonitorInfoW(hMon, &mi) &&
-                    ShouldOverrideWorkAreaToFullMonitor(
-                        static_cast<int>(mi.rcMonitor.left),
-                        static_cast<int>(mi.rcMonitor.top),
-                        static_cast<int>(mi.rcMonitor.right),
-                        static_cast<int>(mi.rcMonitor.bottom),
-                        static_cast<int>(req.left),
-                        static_cast<int>(req.top),
-                        static_cast<int>(req.right),
-                        static_cast<int>(req.bottom)))
-                {
-                    const bool alreadyFull = EqualRect(&mi.rcWork, &mi.rcMonitor) != FALSE;
-                    const ULONGLONG now = GetTickCount64();
-                    ULONGLONG prevLog = g_lastSpiLogTick.load(std::memory_order_relaxed);
-                    if (prevLog == 0 || (now - prevLog) >= 2000ull)
-                    {
-                        if (g_lastSpiLogTick.compare_exchange_strong(prevLog, now, std::memory_order_acq_rel))
-                        {
-                            ShellDiagLog(L"FullWorkArea",
-                                L"IAT SPI_SETWORKAREA (%ld,%ld,%ld,%ld) -> %s (%ld,%ld,%ld,%ld)",
-                                req.left, req.top, req.right, req.bottom,
-                                alreadyFull ? L"noop-already-full" : L"override-full-monitor",
-                                mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom);
-                        }
-                    }
-
-                    if (alreadyFull)
-                        return TRUE;
-
-                    RECT fullRc = mi.rcMonitor;
-                    return orig(uiAction, uiParam, &fullRc, fWinIni);
-                }
-            }
-
-            return orig(uiAction, uiParam, pvParam, fWinIni);
-        }
-
-        void PatchModuleIatForSpi(HMODULE mod, const wchar_t* modLabel) noexcept
-        {
-            if (!mod || (reinterpret_cast<uintptr_t>(mod) & 3u) != 0)
-                return;
-
-            BYTE* base = reinterpret_cast<BYTE*>(mod);
-            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000)
-                return;
-
-            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-            if (nt->Signature != IMAGE_NT_SIGNATURE ||
-                nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR_MAGIC ||
-                nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
-            {
-                return;
-            }
-
-            const DWORD sizeOfImage = nt->OptionalHeader.SizeOfImage;
-            const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-            if (dir.VirtualAddress == 0 ||
-                dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR) ||
-                dir.VirtualAddress >= sizeOfImage)
-            {
-                return;
-            }
-
-            const DWORD maxDescBytes = (std::min)(dir.Size, sizeOfImage - dir.VirtualAddress);
-            const ULONG_PTR hookAddr = reinterpret_cast<ULONG_PTR>(&Hooked_SystemParametersInfoW);
-
-            for (DWORD off = 0; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= maxDescBytes; off += sizeof(IMAGE_IMPORT_DESCRIPTOR))
-            {
-                const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress + off);
-                if (desc->Name == 0 && desc->FirstThunk == 0)
-                    break;
-                if (desc->Name == 0 || desc->FirstThunk == 0 || desc->OriginalFirstThunk == 0)
-                    continue;
-                if (desc->FirstThunk >= sizeOfImage || desc->OriginalFirstThunk >= sizeOfImage)
-                    continue;
-
-                const auto* origThunk = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + desc->OriginalFirstThunk);
-                auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + desc->FirstThunk);
-
-                for (size_t i = 0; ; ++i)
-                {
-                    const size_t thunkByteOff = i * sizeof(IMAGE_THUNK_DATA);
-                    if (desc->OriginalFirstThunk + thunkByteOff + sizeof(IMAGE_THUNK_DATA) > sizeOfImage ||
-                        desc->FirstThunk + thunkByteOff + sizeof(IMAGE_THUNK_DATA) > sizeOfImage)
-                    {
-                        break;
-                    }
-                    if (origThunk[i].u1.AddressOfData == 0 || iatThunk[i].u1.Function == 0)
-                        break;
-                    if (IMAGE_SNAP_BY_ORDINAL(origThunk[i].u1.Ordinal))
-                        continue;
-
-                    const ULONG_PTR nameRva = static_cast<ULONG_PTR>(origThunk[i].u1.AddressOfData);
-                    if (nameRva + sizeof(WORD) + sizeof("SystemParametersInfoW") > sizeOfImage)
-                        continue;
-
-                    const auto* byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + nameRva);
-                    if (std::strcmp(reinterpret_cast<const char*>(byName->Name), "SystemParametersInfoW") != 0)
-                        continue;
-
-                    volatile ULONG_PTR* slot = reinterpret_cast<volatile ULONG_PTR*>(&iatThunk[i].u1.Function);
-                    const ULONG_PTR curVal = *slot;
-                    if (curVal == 0 || curVal == hookAddr)
-                        continue;
-
-                    SystemParametersInfoWFn expectedOrig = nullptr;
-                    g_origSpi.compare_exchange_strong(
-                        expectedOrig,
-                        reinterpret_cast<SystemParametersInfoWFn>(curVal),
-                        std::memory_order_acq_rel);
-
-                    DWORD oldProt = 0;
-                    if (VirtualProtect(const_cast<ULONG_PTR*>(slot), sizeof(ULONG_PTR), PAGE_READWRITE, &oldProt))
-                    {
-                        const ULONG_PTR prevVal = reinterpret_cast<ULONG_PTR>(
-                            InterlockedExchangePointer(
-                                reinterpret_cast<PVOID volatile*>(slot),
-                                reinterpret_cast<PVOID>(hookAddr)));
-                        DWORD dummy = 0;
-                        VirtualProtect(const_cast<ULONG_PTR*>(slot), sizeof(ULONG_PTR), oldProt, &dummy);
-                        if (prevVal != hookAddr)
-                            g_patchedSpiSlots.push_back(PatchedSpiSlot{ slot, prevVal });
-                        ShellDiagLog(L"FullWorkArea",
-                            L"Patched SystemParametersInfoW IAT in %s (slot=0x%p orig=0x%p)",
-                            modLabel,
-                            const_cast<const void*>(reinterpret_cast<const volatile void*>(slot)),
-                            reinterpret_cast<void*>(prevVal));
-                    }
-                    else
-                    {
-                        ShellDiagLog(L"FullWorkArea",
-                            L"VirtualProtect failed patching IAT in %s err=%lu",
-                            modLabel, GetLastError());
-                    }
-                }
-            }
-        }
-
-        void InstallWorkAreaIatHook() noexcept
-        {
-            std::lock_guard<std::mutex> lock(g_spiHookMutex);
-            HMODULE hExplorer = GetModuleHandleW(nullptr);
-            HMODULE hTaskbar = GetModuleHandleW(L"Taskbar.dll");
-            if (hExplorer && hExplorer != g_hookedExplorerMod)
-            {
-                PatchModuleIatForSpi(hExplorer, L"explorer.exe");
-                g_hookedExplorerMod = hExplorer;
-            }
-            if (hTaskbar && hTaskbar != g_hookedTaskbarMod)
-            {
-                PatchModuleIatForSpi(hTaskbar, L"Taskbar.dll");
-                g_hookedTaskbarMod = hTaskbar;
-            }
-            g_spiHookActive.store(true, std::memory_order_release);
-        }
-
-        void UninstallWorkAreaIatHook() noexcept
-        {
-            g_spiHookActive.store(false, std::memory_order_release);
-            const ULONG_PTR hookAddr = reinterpret_cast<ULONG_PTR>(&Hooked_SystemParametersInfoW);
-            {
-                std::lock_guard<std::mutex> lock(g_spiHookMutex);
-                for (const auto& entry : g_patchedSpiSlots)
-                {
-                    if (!entry.slotAddr)
-                        continue;
-                    MEMORY_BASIC_INFORMATION mbi{};
-                    if (VirtualQuery(const_cast<const ULONG_PTR*>(entry.slotAddr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
-                        mbi.State == MEM_COMMIT &&
-                        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 &&
-                        *entry.slotAddr == hookAddr)
-                    {
-                        DWORD oldProt = 0;
-                        if (VirtualProtect(const_cast<ULONG_PTR*>(entry.slotAddr), sizeof(ULONG_PTR), PAGE_READWRITE, &oldProt))
-                        {
-                            InterlockedExchangePointer(
-                                reinterpret_cast<PVOID volatile*>(entry.slotAddr),
-                                reinterpret_cast<PVOID>(entry.origFunc));
-                            DWORD dummy = 0;
-                            VirtualProtect(const_cast<ULONG_PTR*>(entry.slotAddr), sizeof(ULONG_PTR), oldProt, &dummy);
-                        }
-                    }
-                }
-                g_patchedSpiSlots.clear();
-                g_hookedExplorerMod = nullptr;
-                g_hookedTaskbarMod = nullptr;
-            }
-            for (int i = 0; i < 200 && g_spiInFlight.load(std::memory_order_acquire) > 0; ++i)
-                Sleep(1);
-        }
 
         struct BridgeCtx
         {
@@ -527,7 +289,6 @@ namespace winrings
 
         if (m_enabled)
         {
-            InstallWorkAreaIatHook();
             SyncHotkeys(cfg.fullWorkAreaHotkeys);
             ApplyFullWorkArea(true);
             if (m_centerMode)
@@ -557,7 +318,8 @@ namespace winrings
                 KillTimer(m_hwnd, kTimerWorkArea);
                 KillTimer(m_hwnd, kTimerTray);
                 KillTimer(m_hwnd, kTimerVerify);
-                UninstallWorkAreaIatHook();
+                KillTimer(m_hwnd, kTimerRefit);
+                m_refitPendingSince = 0;
                 RestoreTaskbarLayout();
                 RestoreDefaultWorkArea();
                 if (m_onVisibilityChanged)
@@ -566,7 +328,6 @@ namespace winrings
             return;
         }
 
-        InstallWorkAreaIatHook();
         SyncHotkeys(cfg.fullWorkAreaHotkeys);
         ApplyFullWorkArea();
 
@@ -597,9 +358,9 @@ namespace winrings
             KillTimer(m_hwnd, kTimerWorkArea);
             KillTimer(m_hwnd, kTimerTray);
             KillTimer(m_hwnd, kTimerVerify);
+            KillTimer(m_hwnd, kTimerRefit);
         }
-
-        UninstallWorkAreaIatHook();
+        m_refitPendingSince = 0;
 
         if (m_enabled)
         {
@@ -642,16 +403,9 @@ namespace winrings
         if (!m_enabled)
             return;
 
-        InstallWorkAreaIatHook();
-
-        const bool workNeedsFix = AnyMonitorNeedsFix();
-        const bool winNeedsRefit = workNeedsFix || AnyMaximizedWindowNeedsRefit();
-        if (winNeedsRefit)
-        {
-            ApplyFullWorkArea(true);
-            if (m_hwnd)
-                SetTimer(m_hwnd, kTimerWorkArea, 120, nullptr);
-        }
+        const bool fixedWork = RestoreFullWorkAreaOnly();
+        if (fixedWork || AnyMaximizedWindowNeedsRefit())
+            ScheduleRefitMaximized(kRefitQuietDelayMs);
 
         if (m_centerMode && !m_hidden)
         {
@@ -863,24 +617,50 @@ namespace winrings
         return false;
     }
 
-    void FullWorkAreaCtrl::ApplyFullWorkArea(bool forceRefitMaximized)
+    bool FullWorkAreaCtrl::RestoreFullWorkAreaOnly()
     {
         if (!m_enabled || m_applyingWork)
-            return;
-        InstallWorkAreaIatHook();
+            return false;
         m_applyingWork = true;
         BOOL anyFixed = FALSE;
         EnumDisplayMonitors(nullptr, nullptr, ApplyMonitorProc, reinterpret_cast<LPARAM>(&anyFixed));
         m_applyingWork = false;
+        return anyFixed != FALSE;
+    }
 
-        if (anyFixed || forceRefitMaximized)
+    void FullWorkAreaCtrl::ScheduleRefitMaximized(UINT quietDelayMs)
+    {
+        if (!m_enabled || !m_hwnd)
+            return;
+        const ULONGLONG now = GetTickCount64();
+        if (m_refitPendingSince == 0)
+            m_refitPendingSince = now;
+        const UINT delay = ComputeDebouncedRefitDelayMs(now, m_refitPendingSince, quietDelayMs, kRefitMaxWaitMs);
+        if (delay == 0u)
+        {
+            KillTimer(m_hwnd, kTimerRefit);
+            m_refitPendingSince = 0;
+            RestoreFullWorkAreaOnly();
             RefitPushedMaximizedWindows();
+            return;
+        }
+        SetTimer(m_hwnd, kTimerRefit, delay, nullptr);
+    }
+
+    void FullWorkAreaCtrl::ApplyFullWorkArea(bool forceRefitMaximized)
+    {
+        const bool anyFixed = RestoreFullWorkAreaOnly();
+        if (anyFixed || forceRefitMaximized)
+        {
+            if (m_hwnd)
+                KillTimer(m_hwnd, kTimerRefit);
+            m_refitPendingSince = 0;
+            RefitPushedMaximizedWindows();
+        }
     }
 
     void FullWorkAreaCtrl::RestoreDefaultWorkArea()
     {
-        ScopedSpiBypass bypass;
-        const bool wasActive = g_spiHookActive.exchange(false, std::memory_order_acq_rel);
         RECT rc{};
         if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0))
         {
@@ -888,8 +668,6 @@ namespace winrings
                 rc.top = 1;
             SystemParametersInfoW(SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
         }
-        if (wasActive && m_enabled)
-            g_spiHookActive.store(true, std::memory_order_release);
     }
 
     BOOL CALLBACK FullWorkAreaCtrl::MoveBridgeProc(HWND child, LPARAM lParam)
@@ -1245,7 +1023,16 @@ namespace winrings
             if (wp == kTimerWorkArea)
             {
                 KillTimer(hwnd, kTimerWorkArea);
-                ApplyFullWorkArea(true);
+                if (RestoreFullWorkAreaOnly() || AnyMaximizedWindowNeedsRefit())
+                    ScheduleRefitMaximized(kRefitQuietDelayMs);
+                return 0;
+            }
+            if (wp == kTimerRefit)
+            {
+                KillTimer(hwnd, kTimerRefit);
+                m_refitPendingSince = 0;
+                RestoreFullWorkAreaOnly();
+                RefitPushedMaximizedWindows();
                 return 0;
             }
             if (wp == kTimerTray)
@@ -1276,8 +1063,8 @@ namespace winrings
                 ++m_workBurstCount;
                 if (m_workBurstCount <= 12)
                 {
-                    ApplyFullWorkArea(true);
-                    SetTimer(hwnd, kTimerWorkArea, 100, nullptr);
+                    RestoreFullWorkAreaOnly();
+                    ScheduleRefitMaximized(kRefitQuietDelayMs);
                 }
                 else
                 {
@@ -1332,7 +1119,6 @@ namespace winrings
             m_trayBurstCount = 0;
             if (m_enabled)
             {
-                InstallWorkAreaIatHook();
                 ScheduleWorkAreaApply(80);
                 if (m_centerMode)
                     ScheduleTrayApply(120);

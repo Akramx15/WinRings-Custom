@@ -1273,7 +1273,6 @@ namespace
         case WINRINGS_ADMIN_ACT_REFIT_MAXIMIZED:
             if (!target || !IsWindow(target) || !IsZoomed(target))
                 return false;
-            PostMessageW(target, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
             return SetWindowPos(
                 target,
                 nullptr,

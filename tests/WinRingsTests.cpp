@@ -1723,19 +1723,30 @@ static void TestMaximizedRefitGeometry()
 
 static void TestFullWorkAreaAndWakeHelpers()
 {
-    // Bug #1 IAT SPI_SETWORKAREA override checks
-    CHECK(ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 0, 1920, 1152));   // bottom taskbar
-    CHECK(ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 28, 1920, 1200));   // top bar
-    CHECK(ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 64, 0, 1920, 1200));   // left dock
-    CHECK(ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 0, 1856, 1200));   // right dock
-    CHECK(ShouldOverrideWorkAreaToFullMonitor(-1920, 0, 0, 1080, -1920, 0, 0, 1032));  // secondary negative-X monitor
+    // Bug #1 debounced maximized-window refit delay helper checks
+    // Initial event (pendingSince == 0 -> quietDelayMs)
+    CHECK(ComputeDebouncedRefitDelayMs(10000ull, 0ull, 140u, 450u) == 140u);
 
-    CHECK(!ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 0, 1920, 1200));  // already full monitor
-    CHECK(!ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, -10, 0, 1920, 1152)); // outside left
-    CHECK(!ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 0, 1930, 1152));  // outside right
-    CHECK(!ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 0, 900, 1152));   // < half width
-    CHECK(!ShouldOverrideWorkAreaToFullMonitor(0, 0, 1920, 1200, 0, 0, 1920, 500));   // < half height
-    CHECK(!ShouldOverrideWorkAreaToFullMonitor(0, 0, 0, 1200, 0, 0, 0, 1200));        // empty monitor
+    // Mid-burst (remaining >= quietDelayMs -> quietDelayMs)
+    CHECK(ComputeDebouncedRefitDelayMs(10100ull, 10000ull, 140u, 450u) == 140u);
+    CHECK(ComputeDebouncedRefitDelayMs(10310ull, 10000ull, 140u, 450u) == 140u);
+
+    // Near-cap clamping (elapsed 380 / maxWait 450 -> 70; elapsed 449 / maxWait 450 -> 1)
+    CHECK(ComputeDebouncedRefitDelayMs(10380ull, 10000ull, 140u, 450u) == 70u);
+    CHECK(ComputeDebouncedRefitDelayMs(10449ull, 10000ull, 140u, 450u) == 1u);
+
+    // At/past-cap flush (returns 0 -> flush immediately)
+    CHECK(ComputeDebouncedRefitDelayMs(10450ull, 10000ull, 140u, 450u) == 0u);
+    CHECK(ComputeDebouncedRefitDelayMs(10800ull, 10000ull, 140u, 450u) == 0u);
+
+    // Clock wrap / now <= pendingSince safety (returns quietDelayMs)
+    CHECK(ComputeDebouncedRefitDelayMs(10000ull, 10000ull, 140u, 450u) == 140u);
+    CHECK(ComputeDebouncedRefitDelayMs(9900ull, 10000ull, 140u, 450u) == 140u);
+
+    // Zero quietDelayMs -> 0, zero maxWaitMs -> quietDelayMs
+    CHECK(ComputeDebouncedRefitDelayMs(10050ull, 10000ull, 0u, 450u) == 0u);
+    CHECK(ComputeDebouncedRefitDelayMs(10050ull, 0ull, 0u, 0u) == 0u);
+    CHECK(ComputeDebouncedRefitDelayMs(10500ull, 10000ull, 140u, 0u) == 140u);
 
     // Bug #1 / #2 fullscreen refit skip checks (normal maximized window under FullWorkArea must NOT skip!)
     CHECK(!ShouldSkipRefitForFullscreenWindow(true, true, false));   // normal WS_CAPTION maximized app behind taskbar
