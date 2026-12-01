@@ -3,27 +3,51 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
 function Find-Tool([string]$ToolName) {
-    $hit = Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*\bin\Hostx64\x64\$ToolName" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-    if (-not $hit) {
-        $hit = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\bin\Hostx64\x64\$ToolName" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+    $roots = @()
+    $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path $vswhere) {
+        $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+        if ($vsPath) {
+            $roots += (Join-Path $vsPath 'VC\Tools\MSVC')
+        }
     }
-    if (-not $hit) { throw "Could not locate $ToolName" }
-    return $hit
+    $roots += @(
+        'C:\BuildTools\VC\Tools\MSVC',
+        'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC',
+        'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC',
+        'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC',
+        'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC'
+    )
+    foreach ($r in $roots) {
+        if (-not (Test-Path $r)) { continue }
+        $hit = Get-ChildItem "$r\*\bin\Hostx64\x64\$ToolName" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+        if ($hit) { return $hit }
+    }
+    throw "Could not locate $ToolName"
 }
 
 $dumpbin = Find-Tool 'dumpbin.exe'
 
-$vcvars = @(
+$vcCandidates = @(
+    'C:\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
     'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
     'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat',
     'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat',
     'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat'
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+)
+$vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vswhere) {
+    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    if ($vsPath) {
+        $vcCandidates = @((Join-Path $vsPath 'VC\Auxiliary\Build\vcvars64.bat')) + $vcCandidates
+    }
+}
+$vcvars = $vcCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $vcvars) { throw "Could not locate VS 2022 vcvars64.bat" }
 
 $stagedFiles = @(
     "$root\build\stage\WinRings\WinRingsHost.exe",
     "$root\build\stage\WinRings\WinRingsShell.dll",
-    "$root\build\stage\WinRings\WinRingsTools.exe",
     "$root\build\stage\WinRingsSetup\WinRingsSetup.exe"
 )
 
@@ -43,20 +67,23 @@ foreach ($f in $stagedFiles) {
     Write-Host "  OK (x64, pure native): $(Split-Path -Leaf $f)"
 }
 
+if (Test-Path "$root\build\stage\WinRings\WinRingsTools.exe") {
+    throw "Retired legacy binary must not exist in staging: $root\build\stage\WinRings\WinRingsTools.exe"
+}
+
 Write-Host '==> [2/5] Checking WinRingsShell.dll exports'
 $exp = (& $dumpbin /exports "$root\build\stage\WinRings\WinRingsShell.dll" 2>&1) | Out-String
-foreach ($req in @('WinRings_GetApi', 'WinRings_RunPreview')) {
+foreach ($req in @('WinRings_GetApi', 'WinRings_RunPreview', 'DllGetClassObject', 'DllCanUnloadNow')) {
     if ($exp -notmatch "\b$req\b") {
         throw "Missing required export '$req' in WinRingsShell.dll"
     }
 }
 if ($exp -match 'clr|mscoree') { throw "Unexpected CLR symbol exported" }
-Write-Host '  OK: WinRings_GetApi & WinRings_RunPreview verified'
+Write-Host '  OK: WinRings_GetApi, WinRings_RunPreview, DllGetClassObject & DllCanUnloadNow verified'
 
 Write-Host '==> [3/5] Checking --version exit codes'
 foreach ($exe in @(
     "$root\build\stage\WinRings\WinRingsHost.exe",
-    "$root\build\stage\WinRings\WinRingsTools.exe",
     "$root\build\stage\WinRingsSetup\WinRingsSetup.exe"
 )) {
     $p = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow

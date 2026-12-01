@@ -18,7 +18,7 @@ $identityText = Get-Content -LiteralPath $identityPath -Raw -Encoding UTF8
 if ($identityText -match 'WINRINGS_PRODUCT_VERSION_STR_W\s+L"([^"]+)"') {
     $version = $Matches[1]
 } else {
-    $version = '3.0.7.0'
+    $version = '4.0.0.0'
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -36,7 +36,7 @@ if (-not $SourceDir) {
     $SourceDir = Join-Path $repoRoot 'build\stage\WinRings'
 }
 
-$requiredBins = @('WinRingsHost.exe', 'WinRingsShell.dll', 'WinRingsTools.exe')
+$requiredBins = @('WinRingsHost.exe', 'WinRingsShell.dll')
 foreach ($bin in $requiredBins) {
     $srcFile = Join-Path $SourceDir $bin
     if (-not (Test-Path -LiteralPath $srcFile)) {
@@ -85,6 +85,12 @@ if (-not $NoLaunch) {
         Start-Sleep -Milliseconds 400
     }
 
+    # Stop any legacy v3 WinRingsTools.exe instances before swapping binaries.
+    $legacyToolsProcs = Get-Process -Name 'WinRingsTools' -ErrorAction SilentlyContinue
+    if ($legacyToolsProcs) {
+        $legacyToolsProcs | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
+
     # Stop Open-Shell StartMenu.exe cleanly (never touch Windows StartMenuExperienceHost).
     $openShellProcs = Get-Process -Name 'StartMenu' -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path -like '*Open-Shell*'
@@ -125,6 +131,7 @@ if (-not $NoLaunch) {
 
 Write-Host "==> Staging binaries to $installDir..."
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+Remove-Item -LiteralPath (Join-Path $installDir 'WinRingsTools.exe') -Force -ErrorAction SilentlyContinue
 foreach ($bin in $requiredBins) {
     Copy-Item -LiteralPath (Join-Path $SourceDir $bin) -Destination (Join-Path $installDir $bin) -Force
 }

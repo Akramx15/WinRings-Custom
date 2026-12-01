@@ -1,4 +1,5 @@
 #include <Windows.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <sddl.h>
@@ -22,8 +23,10 @@
 #include "../shared/ElevationUtil.h"
 #include "../shared/WinRingsApi.h"
 #include "../shared/WinRingsConfig.h"
+#include "../shared/WinRingsDeltaIpc.h"
 #include "../shell/GestureEngine.h"
 #include "../shell/InputEngine.h"
+#include "SettingsWindow.h"
 
 using namespace winrings;
 
@@ -32,23 +35,13 @@ namespace
     constexpr UINT_PTR kRetryTimer = 1;
     constexpr UINT_PTR kInjectionTimer = 2;
     constexpr UINT_PTR kStopTimer = 3;
-    constexpr UINT_PTR kTrayRetryTimer = 4;
     constexpr UINT_PTR kAdminWatchdogTimer = 5;
     constexpr UINT_PTR kAdminConfigSyncTimer = 6;
     constexpr DWORD kInjectionTimeoutMs = 6000;
     constexpr DWORD kStopTimeoutMs = 5500;
     constexpr DWORD kRetryDelayMs[] = { 100, 250, 500, 1000, 2000, 4000, 4000 };
 
-    constexpr UINT kTrayCallbackMsg = WM_APP + 100;
     constexpr UINT kMsgAdminShakeTriggered = WM_APP + 101;
-    constexpr UINT kTrayIconId = 1;
-    constexpr UINT kMenuCmdOpenRing = 1001;
-    constexpr UINT kMenuCmdToggleTopBar = 1002;
-    constexpr UINT kMenuCmdSettings = 1003;
-    constexpr UINT kMenuCmdReload = 1004;
-    constexpr UINT kMenuCmdConfigFolder = 1005;
-    constexpr UINT kMenuCmdExit = 1006;
-    constexpr UINT kMenuCmdToggleMediaIsland = 1007;
 
     constexpr wchar_t kSafetyDisabledValue[] = L"InjectionDisabled";
     constexpr wchar_t kCrashCountValue[] = L"AbnormalExplorerExitCount";
@@ -129,6 +122,8 @@ namespace
         ExplorerTarget explorer;
         size_t retryIndex = 0;
         bool pendingToggle = false;
+        bool pendingToggleTopBar = false;
+        bool pendingToggleMediaIsland = false;
         bool exitPending = false;
         bool activationCommitted = false;
         bool initializationPending = false;
@@ -145,6 +140,7 @@ namespace
         bool inputStateApplied = false;
         bool sessionEnding = false;
         bool authenticatedDisarmed = false;
+        bool userPaused = false;
         HMODULE wtsApi = nullptr;
         WTSRegisterSessionNotificationFn registerSessionNotification = nullptr;
         WTSUnregisterSessionNotificationFn unregisterSessionNotification = nullptr;
@@ -152,15 +148,13 @@ namespace
         HPOWERNOTIFY displayPowerNotify = nullptr;
         DWORD lastDisplayState = 1;
         UINT_PTR attemptCookie = 0;
-        bool trayAdded = false;
-        HICON trayIcon = nullptr;
-        unsigned trayRetryCount = 0;
         bool isElevated = false;
         bool adminBridgeArmed = false;
         SwitcherConfig config;
         InputEngine adminInput;
         GestureEngine adminGestures;
         POINT pendingAdminShakePt{};
+        winrings::host::SettingsHostUi ui;
     };
 
     HostRuntime g_runtime;
@@ -175,43 +169,52 @@ namespace
 
     void HostDiagLog(const wchar_t* fmt, ...) noexcept
     {
-        try
+        wchar_t body[512]{};
+        va_list ap{};
+        va_start(ap, fmt);
+        _vsnwprintf_s(body, _countof(body), _TRUNCATE, fmt ? fmt : L"", ap);
+        va_end(ap);
+
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t lineW[768]{};
+        const int lineChars = _snwprintf_s(lineW, _countof(lineW), _TRUNCATE,
+            L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] [pid=%lu tid=%lu] [Host] %s\r\n",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+            GetCurrentProcessId(), GetCurrentThreadId(), body);
+        if (lineChars <= 0)
+            return;
+
+        wchar_t appData[MAX_PATH]{};
+        if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appData)) ||
+            appData[0] == L'\0')
+            return;
+
+        wchar_t dir[MAX_PATH]{};
+        if (_snwprintf_s(dir, _countof(dir), _TRUNCATE, L"%s\\WinRings", appData) <= 0)
+            return;
+        SHCreateDirectoryExW(nullptr, dir, nullptr);
+
+        wchar_t logPath[MAX_PATH]{};
+        if (_snwprintf_s(logPath, _countof(logPath), _TRUNCATE, L"%s\\shell_diag.log", dir) <= 0)
+            return;
+
+        HANDLE file = CreateFileW(logPath, FILE_APPEND_DATA | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return;
+
+        LARGE_INTEGER zero{};
+        SetFilePointerEx(file, zero, nullptr, FILE_END);
+        char utf8[2048]{};
+        const int utf8Bytes = WideCharToMultiByte(CP_UTF8, 0, lineW, lineChars,
+            utf8, static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+        if (utf8Bytes > 0)
         {
-            wchar_t body[512]{};
-            va_list ap{};
-            va_start(ap, fmt);
-            _vsnwprintf_s(body, _countof(body), _TRUNCATE, fmt ? fmt : L"", ap);
-            va_end(ap);
-
-            SYSTEMTIME st{};
-            GetLocalTime(&st);
-            wchar_t lineW[768]{};
-            _snwprintf_s(lineW, _countof(lineW), _TRUNCATE,
-                L"[%04u-%02u-%02u %02u:%02u:%02u.%03u] [pid=%lu tid=%lu] [Host] %s\r\n",
-                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
-                GetCurrentProcessId(), GetCurrentThreadId(), body);
-
-            const std::wstring dir = SwitcherConfig::AppDataDirectory();
-            if (dir.empty())
-                return;
-            SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-            const std::wstring logPath = dir + L"\\shell_diag.log";
-
-            HANDLE file = CreateFileW(logPath.c_str(), FILE_APPEND_DATA | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE)
-                return;
-            LARGE_INTEGER zero{};
-            SetFilePointerEx(file, zero, nullptr, FILE_END);
-            const std::string utf8 = WideToUtf8(lineW);
-            if (!utf8.empty())
-            {
-                DWORD written = 0;
-                WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-            }
-            CloseHandle(file);
+            DWORD written = 0;
+            WriteFile(file, utf8, static_cast<DWORD>(utf8Bytes), &written, nullptr);
         }
-        catch (...) {}
+        CloseHandle(file);
     }
 
     double QueryHostPrimaryDpiScale() noexcept
@@ -275,7 +278,7 @@ namespace
         if (GetMonitorInfoW(mon, &mi))
         {
             const double scale = QueryHostPrimaryDpiScale();
-            const int barDip = (std::clamp)(g_runtime.config.topBarHeightDip, 24, 48);
+            const int barDip = std::clamp(g_runtime.config.topBarHeightDip, 24, 48);
             const int barPx = static_cast<int>(std::lround(static_cast<double>(barDip) * scale));
             hitTop = (std::min)(rc.top, mi.rcMonitor.top);
             hitBottom = (std::max)(rc.bottom, mi.rcMonitor.top + barPx);
@@ -287,12 +290,30 @@ namespace
     bool ShouldAdminBridgeHandle(POINT pt, bool isKeyboardOrRaw) noexcept
     {
         const bool shellReady = (g_runtime.status == WINRINGS_HOST_STATUS_READY);
-        if (!g_runtime.isElevated || !shellReady || !g_runtime.interactiveInput)
+        if (!g_runtime.isElevated || !shellReady || !g_runtime.interactiveInput || g_runtime.userPaused)
             return false;
         if (IsOverlayWindowVisible())
             return false;
-        const bool fgElev = IsWindowElevated(GetForegroundWindow());
-        const bool cursorElev = isKeyboardOrRaw ? false : IsWindowElevated(WindowFromPoint(pt));
+
+        HWND fg = GetForegroundWindow();
+        if (fg)
+        {
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid == GetCurrentProcessId())
+                return false;
+        }
+        HWND cursorWnd = isKeyboardOrRaw ? nullptr : WindowFromPoint(pt);
+        if (cursorWnd)
+        {
+            DWORD cwPid = 0;
+            GetWindowThreadProcessId(cursorWnd, &cwPid);
+            if (cwPid == GetCurrentProcessId())
+                return false;
+        }
+
+        const bool fgElev = IsWindowElevated(fg);
+        const bool cursorElev = isKeyboardOrRaw ? false : IsWindowElevated(cursorWnd);
         return ShouldAdminBridgeInterceptInput(
             g_runtime.isElevated,
             shellReady,
@@ -987,8 +1008,12 @@ namespace
         }
         if (!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow))
             return false;
-        if (cmd == WINRINGS_CMD_TOGGLE_RING)
+        if (cmd == WINRINGS_CMD_TOGGLE_RING ||
+            cmd == WINRINGS_CMD_ADMIN_TOGGLE_RING ||
+            cmd == WINRINGS_CMD_OPEN_RING_AT)
+        {
             AllowSetForegroundWindow(g_runtime.explorer.processId);
+        }
 
         if (outResult)
         {
@@ -1001,6 +1026,32 @@ namespace
         }
         return PostMessageW(g_runtime.shellControlWindow, g_runtime.shellCommandMessage,
             static_cast<WPARAM>(cmd), 0) != FALSE;
+    }
+
+    bool ForwardDeltaToShell(const WinRingsDeltaPacket& pkt)
+    {
+        if (!ExplorerProcessStillAlive())
+            return false;
+        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) &&
+            g_runtime.explorer.processId)
+        {
+            g_runtime.shellControlWindow = FindShellControlWindow(g_runtime.explorer.processId);
+        }
+        if (!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow))
+            return false;
+
+        COPYDATASTRUCT cds{};
+        cds.dwData = WINRINGS_COPYDATA_DELTA_V1;
+        cds.cbData = sizeof(WinRingsDeltaPacket);
+        cds.lpData = const_cast<WinRingsDeltaPacket*>(&pkt);
+        DWORD_PTR res = 0;
+        if (!SendMessageTimeoutW(g_runtime.shellControlWindow, WM_COPYDATA,
+            reinterpret_cast<WPARAM>(g_runtime.window), reinterpret_cast<LPARAM>(&cds),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, 600, &res))
+        {
+            return false;
+        }
+        return res != 0;
     }
 
     LPARAM PackPointLParam(POINT pt) noexcept
@@ -1068,11 +1119,17 @@ namespace
 
         GestureEngine::Callbacks gCb{};
         gCb.isRingOpen = []() { return IsOverlayWindowVisible(); };
-        gCb.onToggleRing = []() { SendShellAdminCommand(WINRINGS_CMD_ADMIN_TOGGLE_RING); };
+        gCb.onToggleRing = []() {
+            if (!g_runtime.userPaused)
+                SendShellAdminCommand(WINRINGS_CMD_ADMIN_TOGGLE_RING);
+        };
         gCb.onOpenRing = []() {
-            POINT pt{};
-            GetCursorPos(&pt);
-            SendShellAdminCommand(WINRINGS_CMD_OPEN_RING_AT, PackPointLParam(pt));
+            if (!g_runtime.userPaused)
+            {
+                POINT pt{};
+                GetCursorPos(&pt);
+                SendShellAdminCommand(WINRINGS_CMD_OPEN_RING_AT, PackPointLParam(pt));
+            }
         };
         gCb.isPointOverMediaIsland = [](POINT pt) { return IsPointOverMediaIslandBar(pt); };
         gCb.onMediaIslandTouchpadWheel = [](short delta) {
@@ -1089,10 +1146,10 @@ namespace
         iCb.shouldSuppressTouchpadMouse = [](UINT msg) {
             return g_runtime.adminGestures.ShouldSuppressMouseButton(msg);
         };
-        iCb.onTriggerPressed = [](int, int) {
+        iCb.onTriggerPressed = [](int, int, const std::wstring&) {
             SendShellAdminCommand(WINRINGS_CMD_ADMIN_TOGGLE_RING);
         };
-        iCb.onToggleRequested = []() {
+        iCb.onToggleRequested = [](const std::wstring&) {
             SendShellAdminCommand(WINRINGS_CMD_ADMIN_TOGGLE_RING);
         };
         iCb.onDoubleTapLastApp = []() {
@@ -1120,7 +1177,7 @@ namespace
 
         const bool installed = g_runtime.adminInput.Install(g_runtime.config, std::move(iCb));
         g_runtime.adminInput.UpdateCachedDpiScale(QueryHostPrimaryDpiScale());
-        g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput);
+        g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput || g_runtime.userPaused);
         g_runtime.adminBridgeArmed = installed;
         SetTimer(g_runtime.window, kAdminWatchdogTimer, 2000, nullptr);
         HostDiagLog(L"AdminInputBridge armed (elevated=1 hooks=%d)", installed ? 1 : 0);
@@ -1268,7 +1325,7 @@ namespace
             g_runtime.pendingToggle = false;
         if (g_runtime.adminBridgeArmed)
         {
-            g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput);
+            g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput || g_runtime.userPaused);
             if (g_runtime.interactiveInput)
             {
                 g_runtime.adminInput.ResetTransientState();
@@ -1432,6 +1489,7 @@ namespace
     void RequestStop()
     {
         g_runtime.exitPending = true;
+        g_runtime.ui.CloseWindow();
         if (g_runtime.initializationPending)
         {
             g_runtime.status = WINRINGS_HOST_STATUS_STOPPING;
@@ -1462,6 +1520,7 @@ namespace
                 IssueShutdownRequest(true);
             else
                 g_runtime.status = WINRINGS_HOST_STATUS_STARTING;
+            g_runtime.ui.NotifyHostStatusChanged();
             return;
         }
         g_runtime.status = WINRINGS_HOST_STATUS_READY;
@@ -1472,12 +1531,34 @@ namespace
             return;
         }
         if (!ReconcileInteractiveInput())
+        {
+            g_runtime.ui.NotifyHostStatusChanged();
             return;
-        if (g_runtime.pendingToggle)
+        }
+        if (g_runtime.userPaused)
+            ForwardDeltaToShell(MakeSimpleDelta(DeltaOp::SetRingPaused, 1u));
+        if (g_runtime.pendingToggle && !g_runtime.userPaused)
         {
             if (SendShellCommand(WINRINGS_CMD_TOGGLE_RING))
                 g_runtime.pendingToggle = false;
         }
+        if (g_runtime.pendingToggleTopBar)
+        {
+            if (SendShellCommand(WINRINGS_CMD_TOGGLE_TOPBAR))
+            {
+                g_runtime.pendingToggleTopBar = false;
+                SetTimer(g_runtime.window, kAdminConfigSyncTimer, 200, nullptr);
+            }
+        }
+        if (g_runtime.pendingToggleMediaIsland)
+        {
+            if (SendShellCommand(WINRINGS_CMD_TOGGLE_MEDIA_ISLAND))
+            {
+                g_runtime.pendingToggleMediaIsland = false;
+                SetTimer(g_runtime.window, kAdminConfigSyncTimer, 200, nullptr);
+            }
+        }
+        g_runtime.ui.NotifyHostStatusChanged();
     }
 
     void HandleDllStatus(WinRingsDllStatus status, DWORD explorerPid, UINT_PTR cookie)
@@ -1498,6 +1579,7 @@ namespace
             g_runtime.activationCommitted = false;
             CancelTimers();
             g_runtime.status = WINRINGS_HOST_STATUS_FAILED;
+            g_runtime.ui.NotifyHostStatusChanged();
             if (g_runtime.exitPending)
                 DestroyWindow(g_runtime.window);
             break;
@@ -1513,6 +1595,7 @@ namespace
                 g_runtime.status = WINRINGS_HOST_STATUS_STARTING;
             else
                 g_runtime.status = WINRINGS_HOST_STATUS_FAILED;
+            g_runtime.ui.NotifyHostStatusChanged();
             break;
         }
     }
@@ -1558,331 +1641,7 @@ namespace
             g_runtime.retryIndex = 0;
             BeginConnection(true);
         }
-    }
-
-    void LaunchSiblingTools(const wchar_t* args)
-    {
-        std::wstring toolsPath;
-        if (!ResolveSiblingBinary(WINRINGS_TOOLS_FILENAME_W, toolsPath))
-            return;
-        SHELLEXECUTEINFOW sei{ sizeof(sei) };
-        sei.lpFile = toolsPath.c_str();
-        sei.lpParameters = args;
-        sei.nShow = SW_SHOWNORMAL;
-        ShellExecuteExW(&sei);
-    }
-
-    HICON CreateWinRingsTrayIcon() noexcept
-    {
-        constexpr int kSize = 32;
-        BITMAPV5HEADER bi{};
-        bi.bV5Size = sizeof(bi);
-        bi.bV5Width = kSize;
-        bi.bV5Height = -kSize; // top-down
-        bi.bV5Planes = 1;
-        bi.bV5BitCount = 32;
-        bi.bV5Compression = BI_BITFIELDS;
-        bi.bV5RedMask = 0x00FF0000;
-        bi.bV5GreenMask = 0x0000FF00;
-        bi.bV5BlueMask = 0x000000FF;
-        bi.bV5AlphaMask = 0xFF000000;
-
-        void* bits = nullptr;
-        HDC screenDc = GetDC(nullptr);
-        HBITMAP colorBmp = CreateDIBSection(screenDc, reinterpret_cast<BITMAPINFO*>(&bi),
-            DIB_RGB_COLORS, &bits, nullptr, 0);
-        ReleaseDC(nullptr, screenDc);
-        if (!colorBmp || !bits)
-        {
-            if (colorBmp)
-                DeleteObject(colorBmp);
-            return LoadIconW(nullptr, IDI_APPLICATION);
-        }
-
-        auto* px = static_cast<uint32_t*>(bits);
-        constexpr float cx = (kSize - 1) * 0.5f;
-        constexpr float cy = (kSize - 1) * 0.5f;
-        for (int y = 0; y < kSize; ++y)
-        {
-            for (int x = 0; x < kSize; ++x)
-            {
-                const float dx = static_cast<float>(x) - cx;
-                const float dy = static_cast<float>(y) - cy;
-                const float dist = std::sqrt(dx * dx + dy * dy);
-
-                // Outer ring radius ~11.2, stroke thickness ~3.2, plus small center dot ~2.2
-                const float ringDist = std::fabs(dist - 10.8f);
-                float alpha = 0.0f;
-                if (ringDist < 2.4f)
-                    alpha = (std::clamp)(2.4f - ringDist, 0.0f, 1.0f);
-                if (dist < 2.8f)
-                    alpha = (std::max)(alpha, (std::clamp)(2.8f - dist, 0.0f, 1.0f));
-
-                if (alpha > 0.01f)
-                {
-                    const uint32_t a = static_cast<uint32_t>(alpha * 255.0f + 0.5f);
-                    // Cyan-blue gradient (#31B8FF -> #1F7BFF)
-                    const float t = (static_cast<float>(y) / static_cast<float>(kSize));
-                    const uint32_t r = static_cast<uint32_t>((49.0f * (1.0f - t) + 31.0f * t) * alpha);
-                    const uint32_t g = static_cast<uint32_t>((200.0f * (1.0f - t) + 134.0f * t) * alpha);
-                    const uint32_t b = static_cast<uint32_t>(255.0f * alpha);
-                    px[y * kSize + x] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-                else
-                {
-                    px[y * kSize + x] = 0;
-                }
-            }
-        }
-
-        HBITMAP maskBmp = CreateBitmap(kSize, kSize, 1, 1, nullptr);
-        ICONINFO ii{};
-        ii.fIcon = TRUE;
-        ii.hbmMask = maskBmp;
-        ii.hbmColor = colorBmp;
-        HICON icon = CreateIconIndirect(&ii);
-        DeleteObject(colorBmp);
-        if (maskBmp)
-            DeleteObject(maskBmp);
-        return icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
-    }
-
-    void EnsureTrayIconPromoted() noexcept
-    {
-        HKEY hRoot = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings",
-                0, KEY_READ | KEY_WRITE, &hRoot) != ERROR_SUCCESS || !hRoot)
-        {
-            return;
-        }
-
-        wchar_t subKeyName[128]{};
-        for (DWORD idx = 0; ; ++idx)
-        {
-            DWORD nameLen = _countof(subKeyName);
-            if (RegEnumKeyExW(hRoot, idx, subKeyName, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
-                break;
-
-            HKEY hSub = nullptr;
-            if (RegOpenKeyExW(hRoot, subKeyName, 0, KEY_READ | KEY_WRITE, &hSub) != ERROR_SUCCESS || !hSub)
-                continue;
-
-            wchar_t exePath[512]{};
-            DWORD cbExe = sizeof(exePath);
-            DWORD type = 0;
-            const bool hasExe = (RegQueryValueExW(hSub, L"ExecutablePath", nullptr, &type,
-                reinterpret_cast<LPBYTE>(exePath), &cbExe) == ERROR_SUCCESS &&
-                (type == REG_SZ || type == REG_EXPAND_SZ));
-
-            wchar_t tip[256]{};
-            DWORD cbTip = sizeof(tip);
-            const bool hasTip = (RegQueryValueExW(hSub, L"InitialTooltip", nullptr, &type,
-                reinterpret_cast<LPBYTE>(tip), &cbTip) == ERROR_SUCCESS &&
-                (type == REG_SZ || type == REG_EXPAND_SZ));
-
-            if ((hasExe && wcsstr(exePath, L"WinRingsHost.exe") != nullptr) ||
-                (hasTip && wcsstr(tip, L"WinRings") != nullptr))
-            {
-                DWORD promoted = 0;
-                DWORD cbPromoted = sizeof(promoted);
-                DWORD valType = 0;
-                const LONG qRes = RegQueryValueExW(hSub, L"IsPromoted", nullptr, &valType,
-                    reinterpret_cast<LPBYTE>(&promoted), &cbPromoted);
-                if (qRes != ERROR_SUCCESS || promoted != 1u)
-                {
-                    const DWORD one = 1u;
-                    RegSetValueExW(hSub, L"IsPromoted", 0, REG_DWORD,
-                        reinterpret_cast<const BYTE*>(&one), sizeof(one));
-                }
-            }
-            RegCloseKey(hSub);
-        }
-        RegCloseKey(hRoot);
-    }
-
-    void AddTrayIcon(HWND hwnd)
-    {
-        if (!g_runtime.trayIcon)
-            g_runtime.trayIcon = CreateWinRingsTrayIcon();
-
-        NOTIFYICONDATAW nid{ sizeof(nid) };
-        nid.hWnd = hwnd;
-        nid.uID = kTrayIconId;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = kTrayCallbackMsg;
-        nid.hIcon = g_runtime.trayIcon;
-        wcscpy_s(nid.szTip, L"WinRings — Radial Switcher & Top Bar");
-        if (Shell_NotifyIconW(NIM_ADD, &nid) || Shell_NotifyIconW(NIM_MODIFY, &nid))
-        {
-            g_runtime.trayAdded = true;
-            KillTimer(hwnd, kTrayRetryTimer);
-            EnsureTrayIconPromoted();
-        }
-        else if (g_runtime.trayRetryCount < 30)
-        {
-            ++g_runtime.trayRetryCount;
-            SetTimer(hwnd, kTrayRetryTimer, 1000, nullptr);
-        }
-    }
-
-    void RemoveTrayIcon(HWND hwnd)
-    {
-        KillTimer(hwnd, kTrayRetryTimer);
-        if (g_runtime.trayAdded)
-        {
-            NOTIFYICONDATAW nid{ sizeof(nid) };
-            nid.hWnd = hwnd;
-            nid.uID = kTrayIconId;
-            Shell_NotifyIconW(NIM_DELETE, &nid);
-            g_runtime.trayAdded = false;
-        }
-        if (g_runtime.trayIcon)
-        {
-            DestroyIcon(g_runtime.trayIcon);
-            g_runtime.trayIcon = nullptr;
-        }
-    }
-
-    void EnableDarkWin32Menus() noexcept
-    {
-        if (HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
-        {
-            using SetPreferredAppModeFn = int (WINAPI*)(int);
-            using FlushMenuThemesFn = void (WINAPI*)();
-            if (auto setMode = reinterpret_cast<SetPreferredAppModeFn>(
-                GetProcAddress(ux, MAKEINTRESOURCEA(135))))
-                setMode(2); // AllowDark
-            if (auto flush = reinterpret_cast<FlushMenuThemesFn>(
-                GetProcAddress(ux, MAKEINTRESOURCEA(136))))
-                flush();
-            FreeLibrary(ux);
-        }
-    }
-
-    void ShowTrayContextMenu(HWND hwnd)
-    {
-        POINT pt{};
-        GetCursorPos(&pt);
-        HMENU menu = CreatePopupMenu();
-        if (!menu)
-            return;
-        const SwitcherConfig cfgNow = SwitcherConfig::LoadOrCreate();
-        AppendMenuW(menu, MF_STRING, kMenuCmdOpenRing, L"Open Ring Now");
-        AppendMenuW(menu, MF_STRING | (cfgNow.topBarEnabled ? MF_CHECKED : MF_UNCHECKED),
-            kMenuCmdToggleTopBar, L"Toggle Top Minimal Bar");
-        AppendMenuW(menu, MF_STRING | (cfgNow.mediaIslandEnabled ? MF_CHECKED : MF_UNCHECKED),
-            kMenuCmdToggleMediaIsland, L"Show Media Island");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kMenuCmdSettings, L"Settings...");
-        AppendMenuW(menu, MF_STRING, kMenuCmdReload, L"Reload Config");
-        AppendMenuW(menu, MF_STRING, kMenuCmdConfigFolder, L"Open Config Folder");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, kMenuCmdExit, L"Exit WinRings");
-        SetMenuDefaultItem(menu, kMenuCmdSettings, FALSE);
-
-        UINT menuFlags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
-        if (cfgNow.topBarEnabled && cfgNow.topBarDockTop)
-        {
-            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi{ sizeof(mi) };
-            if (GetMonitorInfoW(mon, &mi))
-            {
-                const UINT dpi = GetDpiForWindow(hwnd) >= 72 ? GetDpiForWindow(hwnd) : 96u;
-                const int hDip = (std::clamp)(cfgNow.topBarHeightDip, 24, 52);
-                LONG barBottom = mi.rcMonitor.top + MulDiv(hDip, static_cast<int>(dpi), 96);
-                HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-                RECT rcTray{};
-                if (tray && GetWindowRect(tray, &rcTray) &&
-                    rcTray.top <= mi.rcMonitor.top + 8 &&
-                    rcTray.bottom > mi.rcMonitor.top &&
-                    rcTray.bottom <= mi.rcMonitor.top + 120)
-                {
-                    barBottom = (std::max)(barBottom, rcTray.bottom);
-                }
-                if (pt.y < barBottom + 4)
-                {
-                    pt.y = barBottom + 4;
-                    menuFlags |= TPM_TOPALIGN;
-                }
-            }
-        }
-        else if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr))
-        {
-            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO mi{ sizeof(mi) };
-            RECT rcTray{};
-            if (GetMonitorInfoW(mon, &mi) && GetWindowRect(tray, &rcTray) &&
-                rcTray.top <= mi.rcMonitor.top + 8 &&
-                rcTray.bottom > mi.rcMonitor.top &&
-                rcTray.bottom <= mi.rcMonitor.top + 120)
-            {
-                if (pt.y < rcTray.bottom + 4)
-                {
-                    pt.y = rcTray.bottom + 4;
-                    menuFlags |= TPM_TOPALIGN;
-                }
-            }
-        }
-
-        SetForegroundWindow(hwnd);
-        const UINT cmd = TrackPopupMenuEx(menu, menuFlags, pt.x, pt.y, hwnd, nullptr);
-        DestroyMenu(menu);
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-
-        if (g_runtime.explorer.processId)
-            AllowSetForegroundWindow(g_runtime.explorer.processId);
-
-        switch (cmd)
-        {
-        case kMenuCmdOpenRing:
-            if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
-                SendShellCommand(WINRINGS_CMD_TOGGLE_RING);
-            break;
-        case kMenuCmdToggleTopBar:
-        {
-            const bool sent = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
-                SendShellCommand(WINRINGS_CMD_TOGGLE_TOPBAR);
-            if (sent && g_runtime.adminBridgeArmed)
-                SetTimer(hwnd, kAdminConfigSyncTimer, 200, nullptr);
-            HostDiagLog(L"TrayMenu ToggleTopBar: status=%d ctrl=0x%p sent=%d",
-                static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, sent ? 1 : 0);
-            break;
-        }
-        case kMenuCmdToggleMediaIsland:
-        {
-            const bool sent = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
-                SendShellCommand(WINRINGS_CMD_TOGGLE_MEDIA_ISLAND);
-            if (sent && g_runtime.adminBridgeArmed)
-                SetTimer(hwnd, kAdminConfigSyncTimer, 200, nullptr);
-            HostDiagLog(L"TrayMenu ToggleMediaIsland: status=%d ctrl=0x%p sent=%d",
-                static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, sent ? 1 : 0);
-            break;
-        }
-        case kMenuCmdSettings:
-            LaunchSiblingTools(L"--settings");
-            break;
-        case kMenuCmdReload:
-        {
-            const bool sent = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
-                SendShellCommand(WINRINGS_CMD_RELOAD_CONFIG);
-            ReloadAdminBridgeConfig();
-            HostDiagLog(L"TrayMenu ReloadConfig: status=%d ctrl=0x%p sent=%d",
-                static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, sent ? 1 : 0);
-            break;
-        }
-        case kMenuCmdConfigFolder:
-        {
-            const std::wstring dir = SwitcherConfig::AppDataDirectory();
-            SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-            ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            break;
-        }
-        case kMenuCmdExit:
-            RequestStop();
-            break;
-        default:
-            break;
-        }
+        g_runtime.ui.NotifyHostStatusChanged();
     }
 
     const wchar_t* StatusText(WinRingsHostStatus status)
@@ -1901,12 +1660,49 @@ namespace
 
     LRESULT CALLBACK HostWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
     {
+        LRESULT uiResult = 0;
+        if (g_runtime.ui.HandleHostWindowMessage(window, message, wParam, lParam, uiResult))
+            return uiResult;
+
+        if (message == WM_COPYDATA)
+        {
+            const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
+            if (cds && cds->dwData == WINRINGS_COPYDATA_DELTA_V1 &&
+                cds->cbData == sizeof(WinRingsDeltaPacket) && cds->lpData)
+            {
+                const auto* pkt = static_cast<const WinRingsDeltaPacket*>(cds->lpData);
+                if (pkt->op == DeltaOp::SetRingPaused)
+                {
+                    g_runtime.userPaused = (pkt->intParam != 0);
+                    if (g_runtime.adminBridgeArmed)
+                        g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput || g_runtime.userPaused);
+                }
+                if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
+                {
+                    const bool forwarded = ForwardDeltaToShell(*pkt);
+                    if (forwarded && (pkt->op == DeltaOp::ReloadFromDisk ||
+                        pkt->op == DeltaOp::SetTriggers || pkt->op == DeltaOp::SetGestures))
+                    {
+                        ReloadAdminBridgeConfig();
+                    }
+                    return forwarded ? TRUE : FALSE;
+                }
+                return FALSE;
+            }
+            if (cds && cds->dwData == WINRINGS_COPYDATA_WINDOW_ACTION)
+            {
+                return HandleAdminWindowActionCopyData(
+                    reinterpret_cast<HWND>(wParam), cds) ? TRUE : FALSE;
+            }
+            return FALSE;
+        }
+
         if (message == g_runtime.hostControlMessage)
         {
             switch (static_cast<WinRingsHostControl>(wParam))
             {
             case WINRINGS_HOST_CTRL_TOGGLE:
-                if (!g_runtime.interactiveInput)
+                if (!g_runtime.interactiveInput || g_runtime.userPaused)
                     return FALSE;
                 if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
                     return SendShellCommand(WINRINGS_CMD_TOGGLE_RING) ? TRUE : FALSE;
@@ -1927,15 +1723,16 @@ namespace
                 const bool ok = (g_runtime.status == WINRINGS_HOST_STATUS_READY &&
                     SendShellCommand(WINRINGS_CMD_RELOAD_CONFIG));
                 ReloadAdminBridgeConfig();
+                g_runtime.ui.RefreshExternalConfigFromDisk();
                 return ok ? TRUE : FALSE;
             }
             case WINRINGS_HOST_CTRL_TOGGLE_TOPBAR:
             {
                 const bool ok = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
                     SendShellCommand(WINRINGS_CMD_TOGGLE_TOPBAR);
-                if (ok && g_runtime.adminBridgeArmed)
+                if (ok)
                     SetTimer(window, kAdminConfigSyncTimer, 200, nullptr);
-                HostDiagLog(L"CLI --toggle-topbar: status=%d ctrl=0x%p sent=%d",
+                HostDiagLog(L"CTRL ToggleTopBar: status=%d ctrl=0x%p sent=%d",
                     static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, ok ? 1 : 0);
                 return ok ? TRUE : FALSE;
             }
@@ -1943,9 +1740,9 @@ namespace
             {
                 const bool ok = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
                     SendShellCommand(WINRINGS_CMD_TOGGLE_MEDIA_ISLAND);
-                if (ok && g_runtime.adminBridgeArmed)
+                if (ok)
                     SetTimer(window, kAdminConfigSyncTimer, 200, nullptr);
-                HostDiagLog(L"CLI --toggle-media-island: status=%d ctrl=0x%p sent=%d",
+                HostDiagLog(L"CTRL ToggleMediaIsland: status=%d ctrl=0x%p sent=%d",
                     static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, ok ? 1 : 0);
                 return ok ? TRUE : FALSE;
             }
@@ -1954,16 +1751,30 @@ namespace
                 LRESULT shellBits = 0;
                 if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
                     SendShellCommand(WINRINGS_CMD_QUERY_SHELL_STATE, &shellBits);
+                if (g_runtime.userPaused)
+                    shellBits |= WINRINGS_STATE_RING_PAUSED;
                 if (g_runtime.adminBridgeArmed)
                     shellBits |= WINRINGS_STATE_ADMIN_BRIDGE_ACTIVE;
                 return static_cast<LRESULT>(static_cast<DWORD>(g_runtime.status) |
                     (static_cast<DWORD>(shellBits & 0xFFFF) << 16));
             }
+            case WINRINGS_HOST_CTRL_SET_PAUSED:
+                g_runtime.userPaused = (lParam != 0);
+                if (g_runtime.adminBridgeArmed)
+                    g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput || g_runtime.userPaused);
+                if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
+                    ForwardDeltaToShell(MakeSimpleDelta(DeltaOp::SetRingPaused, g_runtime.userPaused ? 1u : 0u));
+                g_runtime.ui.NotifyHostStatusChanged();
+                return TRUE;
             case WINRINGS_HOST_CTRL_RESET_SAFETY:
                 if (!ResetSafetyState())
                     return FALSE;
                 if (g_runtime.status == WINRINGS_HOST_STATUS_SAFETY_DISABLED)
                     BeginConnection(true);
+                g_runtime.ui.NotifyHostStatusChanged();
+                return TRUE;
+            case WINRINGS_HOST_CTRL_OPEN_UI:
+                g_runtime.ui.OpenWindow(true);
                 return TRUE;
             default:
                 return FALSE;
@@ -1980,8 +1791,6 @@ namespace
 
         if (message == g_runtime.taskbarCreatedMessage)
         {
-            g_runtime.trayAdded = false;
-            AddTrayIcon(window);
             if (!g_runtime.exitPending && !ExplorerProcessStillAlive())
             {
                 g_runtime.retryIndex = 0;
@@ -1994,27 +1803,12 @@ namespace
         switch (message)
         {
         case kMsgAdminShakeTriggered:
-            if (g_runtime.adminBridgeArmed && !IsOverlayWindowVisible())
+            if (g_runtime.adminBridgeArmed && !g_runtime.userPaused && !IsOverlayWindowVisible())
             {
-                bool suppressed = false;
-                if (g_runtime.config.shakeSuppressFullscreen)
-                {
-                    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-                    if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-                        (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
-                    {
-                        suppressed = true;
-                    }
-                }
-                if (!suppressed)
+                if (!GestureEngine::IsGameOrFullscreenCursorCaptured(g_runtime.config.shakeSuppressFullscreen))
                     SendShellAdminCommand(WINRINGS_CMD_OPEN_RING_AT, PackPointLParam(g_runtime.pendingAdminShakePt));
             }
             return 0;
-
-        case WM_COPYDATA:
-            return HandleAdminWindowActionCopyData(
-                reinterpret_cast<HWND>(wParam),
-                reinterpret_cast<const COPYDATASTRUCT*>(lParam)) ? TRUE : FALSE;
 
         case WM_INPUT:
             if (g_runtime.adminBridgeArmed)
@@ -2026,11 +1820,6 @@ namespace
             if (g_runtime.adminBridgeArmed)
                 g_runtime.adminInput.UpdateCachedDpiScale(QueryHostPrimaryDpiScale());
             break;
-
-        case kTrayCallbackMsg:
-            if (lParam == WM_LBUTTONUP || lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU)
-                ShowTrayContextMenu(window);
-            return 0;
 
         case WM_WTSSESSION_CHANGE:
             if (wParam == WTS_SESSION_LOGOFF) g_runtime.sessionEnding = true;
@@ -2112,11 +1901,6 @@ namespace
                 DestroyWindow(window);
                 return 0;
             }
-            if (wParam == kTrayRetryTimer)
-            {
-                AddTrayIcon(window);
-                return 0;
-            }
             if (wParam == kAdminWatchdogTimer)
             {
                 if (g_runtime.adminBridgeArmed)
@@ -2130,6 +1914,7 @@ namespace
             {
                 KillTimer(window, kAdminConfigSyncTimer);
                 ReloadAdminBridgeConfig();
+                g_runtime.ui.RefreshExternalConfigFromDisk();
                 return 0;
             }
             break;
@@ -2156,7 +1941,7 @@ namespace
 
         case WM_DESTROY:
             DisarmAdminInputBridge();
-            RemoveTrayIcon(window);
+            g_runtime.ui.ShutdownTray();
             UnregisterSessionNotifications();
             PostQuitMessage(0);
             return 0;
@@ -2180,10 +1965,12 @@ namespace
         Invalid
     };
 
-    LaunchCommand ParseCommand(int argc, wchar_t** argv)
+    LaunchCommand ParseCommand(int argc, wchar_t** argv, bool& outNoTray)
     {
+        outNoTray = false;
         if (argc == 1) return LaunchCommand::Host;
         if (argc != 2) return LaunchCommand::Invalid;
+        if (_wcsicmp(argv[1], L"--no-tray") == 0) { outNoTray = true; return LaunchCommand::Host; }
         if (_wcsicmp(argv[1], L"--toggle") == 0) return LaunchCommand::Toggle;
         if (_wcsicmp(argv[1], L"--toggle-topbar") == 0) return LaunchCommand::ToggleTopBar;
         if (_wcsicmp(argv[1], L"--toggle-media-island") == 0) return LaunchCommand::ToggleMediaIsland;
@@ -2191,7 +1978,7 @@ namespace
         if (_wcsicmp(argv[1], L"--status") == 0) return LaunchCommand::Status;
         if (_wcsicmp(argv[1], L"--reload") == 0) return LaunchCommand::Reload;
         if (_wcsicmp(argv[1], L"--reset-safety") == 0) return LaunchCommand::ResetSafety;
-        if (_wcsicmp(argv[1], L"--settings") == 0) return LaunchCommand::Settings;
+        if (_wcsicmp(argv[1], L"--settings") == 0 || _wcsicmp(argv[1], L"--open") == 0) return LaunchCommand::Settings;
         if (_wcsicmp(argv[1], L"--version") == 0) return LaunchCommand::Version;
         if (_wcsicmp(argv[1], L"--preview") == 0) return LaunchCommand::Preview;
         return LaunchCommand::Invalid;
@@ -2209,7 +1996,7 @@ namespace
         if (!window)
             return ERROR_SERVICE_NOT_ACTIVE;
 
-        if (cmd == LaunchCommand::Toggle)
+        if (cmd == LaunchCommand::Toggle || cmd == LaunchCommand::Settings)
         {
             DWORD hostPid = 0;
             GetWindowThreadProcessId(window, &hostPid);
@@ -2227,6 +2014,7 @@ namespace
         case LaunchCommand::Status: ctrl = WINRINGS_HOST_CTRL_QUERY_DETAILS; break;
         case LaunchCommand::Reload: ctrl = WINRINGS_HOST_CTRL_RELOAD; break;
         case LaunchCommand::ResetSafety: ctrl = WINRINGS_HOST_CTRL_RESET_SAFETY; break;
+        case LaunchCommand::Settings: ctrl = WINRINGS_HOST_CTRL_OPEN_UI; break;
         default: break;
         }
 
@@ -2241,9 +2029,10 @@ namespace
             const auto hostStatus = static_cast<WinRingsHostStatus>(packed & 0xFFFF);
             const UINT32 bits = (packed >> 16) & 0xFFFF;
             wchar_t msg[256]{};
-            swprintf_s(msg, L"WinRingsHost: %s (ring=%d xaml=%d hook=%d backdrop=%d clock=%d appsHidden=%d media=%d admin=%d)",
+            swprintf_s(msg, L"WinRingsHost: %s (ring=%d paused=%d xaml=%d hook=%d backdrop=%d clock=%d appsHidden=%d media=%d admin=%d)",
                 StatusText(hostStatus),
                 (bits & WINRINGS_STATE_RING_READY) ? 1 : 0,
+                (bits & WINRINGS_STATE_RING_PAUSED) ? 1 : 0,
                 (bits & WINRINGS_STATE_XAML_ATTACHED) ? 1 : 0,
                 (bits & WINRINGS_STATE_TOPBAR_HOOKED) ? 1 : 0,
                 (bits & WINRINGS_STATE_BACKDROP_ACTIVE) ? 1 : 0,
@@ -2278,17 +2067,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv)
         return static_cast<int>(GetLastError());
-    const LaunchCommand cmd = ParseCommand(argc, argv);
+    bool noTray = false;
+    const LaunchCommand cmd = ParseCommand(argc, argv, noTray);
     LocalFree(argv);
 
     if (cmd == LaunchCommand::Version)
     {
         WriteParentConsole(L"WinRingsHost " WINRINGS_PRODUCT_VERSION_STR_W L" (ABI 1.0)");
-        return 0;
-    }
-    if (cmd == LaunchCommand::Settings)
-    {
-        LaunchSiblingTools(L"--settings");
         return 0;
     }
     if (cmd == LaunchCommand::Preview)
@@ -2300,6 +2085,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         return ERROR_BAD_ARGUMENTS;
     }
 
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
     g_runtime.instance = instance;
     g_runtime.isElevated = IsCurrentProcessElevated();
     g_runtime.hostControlMessage = RegisterWindowMessageW(WINRINGS_HOST_CONTROL_MESSAGE_W);
@@ -2308,29 +2095,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     g_runtime.taskbarCreatedMessage = RegisterWindowMessageW(WINRINGS_TASKBAR_CREATED_MESSAGE_W);
     if (!g_runtime.hostControlMessage || !g_runtime.shellStatusMessage ||
         !g_runtime.shellCommandMessage || !g_runtime.taskbarCreatedMessage)
+    {
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return static_cast<int>(GetLastError());
+    }
 
     SetLastError(ERROR_SUCCESS);
     UniqueHandle instanceMutex(CreateMutexW(nullptr, TRUE, WINRINGS_HOST_MUTEX_W));
     const DWORD mutexErr = GetLastError();
     if (!instanceMutex && mutexErr != ERROR_ACCESS_DENIED)
+    {
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return static_cast<int>(mutexErr);
+    }
     if (mutexErr == ERROR_ALREADY_EXISTS || mutexErr == ERROR_ACCESS_DENIED)
     {
         if (cmd == LaunchCommand::Host)
+        {
+            if (SUCCEEDED(hrCo)) CoUninitialize();
             return 0;
-        return ForwardToExistingHost(cmd, g_runtime.hostControlMessage);
+        }
+        const int fwdRes = ForwardToExistingHost(cmd, g_runtime.hostControlMessage);
+        if (SUCCEEDED(hrCo)) CoUninitialize();
+        return fwdRes;
     }
 
     if (cmd == LaunchCommand::Status)
     {
         WriteParentConsole(L"WinRingsHost: stopped");
         ReleaseMutex(instanceMutex.get());
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return ERROR_SERVICE_NOT_ACTIVE;
     }
     if (cmd == LaunchCommand::Exit)
     {
         ReleaseMutex(instanceMutex.get());
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return 0;
     }
 
@@ -2341,10 +2141,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     {
         ReleaseMutex(instanceMutex.get());
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return static_cast<int>(GetLastError());
     }
-
-    EnableDarkWin32Menus();
 
     g_runtime.window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         WINRINGS_HOST_WINDOW_CLASS_W, WINRINGS_HOST_WINDOW_TITLE_W, WS_POPUP,
@@ -2352,13 +2151,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (!g_runtime.window)
     {
         ReleaseMutex(instanceMutex.get());
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return static_cast<int>(GetLastError());
     }
 
     ChangeWindowMessageFilterEx(g_runtime.window, g_runtime.hostControlMessage, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_runtime.window, g_runtime.shellStatusMessage, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_runtime.window, g_runtime.taskbarCreatedMessage, MSGFLT_ALLOW, nullptr);
-    ChangeWindowMessageFilterEx(g_runtime.window, kTrayCallbackMsg, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(g_runtime.window, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
 
     HostDiagLog(L"Startup v%s elevated=%d", WINRINGS_PRODUCT_VERSION_STR_W, g_runtime.isElevated ? 1 : 0);
@@ -2368,15 +2167,119 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     {
         DestroyWindow(g_runtime.window);
         ReleaseMutex(instanceMutex.get());
+        if (SUCCEEDED(hrCo)) CoUninitialize();
         return ERROR_WRITE_FAULT;
     }
 
     RegisterSessionNotifications();
-    AddTrayIcon(g_runtime.window);
     if (cmd == LaunchCommand::Toggle)
         g_runtime.pendingToggle = true;
+    else if (cmd == LaunchCommand::ToggleTopBar)
+        g_runtime.pendingToggleTopBar = true;
+    else if (cmd == LaunchCommand::ToggleMediaIsland)
+        g_runtime.pendingToggleMediaIsland = true;
+
+    if (!noTray || cmd == LaunchCommand::Settings)
+    {
+        winrings::host::SettingsHostBridge bridge{};
+        bridge.queryEngineState = []() -> winrings::host::EngineMode {
+            if (g_runtime.status == WINRINGS_HOST_STATUS_SAFETY_DISABLED)
+                return winrings::host::EngineMode::SafetyLocked;
+            if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
+                return g_runtime.userPaused ? winrings::host::EngineMode::Paused : winrings::host::EngineMode::Active;
+            if (g_runtime.status == WINRINGS_HOST_STATUS_STARTING ||
+                g_runtime.status == WINRINGS_HOST_STATUS_INJECTING)
+                return winrings::host::EngineMode::Starting;
+            if (FindWindowExW(HWND_MESSAGE, nullptr, L"WinRings.Preview.Control.v1", nullptr))
+                return winrings::host::EngineMode::PreviewOnly;
+            return winrings::host::EngineMode::Stopped;
+        };
+        bridge.sendDelta = [](const WinRingsDeltaPacket& pkt) -> bool {
+            if (g_runtime.status == WINRINGS_HOST_STATUS_READY && ForwardDeltaToShell(pkt))
+            {
+                if (pkt.op == DeltaOp::ReloadFromDisk ||
+                    pkt.op == DeltaOp::SetTriggers ||
+                    pkt.op == DeltaOp::SetGestures)
+                {
+                    ReloadAdminBridgeConfig();
+                }
+                return true;
+            }
+            if (HWND previewCtrl = FindWindowExW(HWND_MESSAGE, nullptr, L"WinRings.Preview.Control.v1", nullptr))
+            {
+                COPYDATASTRUCT cds{};
+                cds.dwData = WINRINGS_COPYDATA_DELTA_V1;
+                cds.cbData = sizeof(WinRingsDeltaPacket);
+                cds.lpData = const_cast<WinRingsDeltaPacket*>(&pkt);
+                DWORD_PTR res = 0;
+                return SendMessageTimeoutW(previewCtrl, WM_COPYDATA, reinterpret_cast<WPARAM>(g_runtime.window),
+                    reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &res) != FALSE && res != 0;
+            }
+            return false;
+        };
+        bridge.setPaused = [](bool paused) {
+            g_runtime.userPaused = paused;
+            if (g_runtime.adminBridgeArmed)
+                g_runtime.adminInput.SetSuspended(!g_runtime.interactiveInput || paused);
+            if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
+                ForwardDeltaToShell(MakeSimpleDelta(DeltaOp::SetRingPaused, paused ? 1u : 0u));
+            g_runtime.ui.NotifyHostStatusChanged();
+        };
+        bridge.toggleRingNow = []() -> bool {
+            if (!g_runtime.interactiveInput || g_runtime.userPaused || g_runtime.status != WINRINGS_HOST_STATUS_READY)
+                return false;
+            return SendShellCommand(WINRINGS_CMD_TOGGLE_RING);
+        };
+        bridge.toggleTopBar = []() -> bool {
+            const bool ok = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
+                SendShellCommand(WINRINGS_CMD_TOGGLE_TOPBAR);
+            if (ok)
+                SetTimer(g_runtime.window, kAdminConfigSyncTimer, 200, nullptr);
+            HostDiagLog(L"TrayMenu ToggleTopBar: status=%d ctrl=0x%p sent=%d",
+                static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, ok ? 1 : 0);
+            return ok;
+        };
+        bridge.toggleMediaIsland = []() -> bool {
+            const bool ok = (g_runtime.status == WINRINGS_HOST_STATUS_READY) &&
+                SendShellCommand(WINRINGS_CMD_TOGGLE_MEDIA_ISLAND);
+            if (ok)
+                SetTimer(g_runtime.window, kAdminConfigSyncTimer, 200, nullptr);
+            HostDiagLog(L"TrayMenu ToggleMediaIsland: status=%d ctrl=0x%p sent=%d",
+                static_cast<int>(g_runtime.status), g_runtime.shellControlWindow, ok ? 1 : 0);
+            return ok;
+        };
+        bridge.resetSafetyAndStart = []() -> bool {
+            if (!ResetSafetyState())
+                return false;
+            if (g_runtime.status == WINRINGS_HOST_STATUS_SAFETY_DISABLED)
+                BeginConnection(true);
+            g_runtime.ui.NotifyHostStatusChanged();
+            return true;
+        };
+        bridge.restartHook = []() {
+            if (g_runtime.status == WINRINGS_HOST_STATUS_READY)
+            {
+                SendShellCommand(WINRINGS_CMD_RELOAD_CONFIG);
+                ReloadAdminBridgeConfig();
+            }
+            else if (g_runtime.status == WINRINGS_HOST_STATUS_FAILED)
+            {
+                g_runtime.retryIndex = 0;
+                BeginConnection(true);
+            }
+        };
+        bridge.onConfigSaved = []() {
+            ReloadAdminBridgeConfig();
+        };
+        bridge.requestExit = []() {
+            RequestStop();
+        };
+        g_runtime.ui.InitializeTray(instance, g_runtime.window, g_runtime.taskbarCreatedMessage, std::move(bridge));
+    }
 
     BeginConnection(true);
+    if (cmd == LaunchCommand::Settings)
+        g_runtime.ui.OpenWindow(true);
 
     MSG msg{};
     int result = 0;
@@ -2411,12 +2314,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 
     CancelTimers();
     DisarmAdminInputBridge();
+    g_runtime.ui.ShutdownTray();
     g_runtime.explorer.clear();
     if (g_runtime.shellDll)
         FreeLibrary(g_runtime.shellDll);
     if (g_runtime.window && IsWindow(g_runtime.window))
         DestroyWindow(g_runtime.window);
     ReleaseMutex(instanceMutex.get());
+    if (SUCCEEDED(hrCo))
+        CoUninitialize();
     return result;
 }
 
@@ -2424,15 +2330,11 @@ namespace winrings
 {
     void ShellDiagLog(const wchar_t* tag, const wchar_t* fmt, ...) noexcept
     {
-        try
-        {
-            wchar_t body[512]{};
-            va_list ap{};
-            va_start(ap, fmt);
-            _vsnwprintf_s(body, _countof(body), _TRUNCATE, fmt ? fmt : L"", ap);
-            va_end(ap);
-            HostDiagLog(L"[%s] %s", tag ? tag : L"Admin", body);
-        }
-        catch (...) {}
+        wchar_t body[512]{};
+        va_list ap{};
+        va_start(ap, fmt);
+        _vsnwprintf_s(body, _countof(body), _TRUNCATE, fmt ? fmt : L"", ap);
+        va_end(ap);
+        HostDiagLog(L"[%s] %s", tag ? tag : L"Admin", body);
     }
 } // namespace winrings

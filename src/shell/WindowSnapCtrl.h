@@ -27,7 +27,8 @@ namespace winrings
         void UpdateConfig(const SwitcherConfig& cfg) noexcept { m_useSnapAssist = cfg.dragToSnapUseSnapAssist; }
 
         void BeginOpenWindowDrag(HWND targetHwnd, POINT cursorPt);
-        void BeginClosedAppDrag(SlotKind kind, std::wstring label, std::wstring pathOrUrl, POINT cursorPt);
+        void BeginClosedAppDrag(SlotKind kind, std::wstring label, std::wstring pathOrUrl, POINT cursorPt,
+            std::wstring arguments = L"", bool runAsAdmin = false);
         void OnWindowCreatedOrActivated(HWND hwnd);
 
         bool IsFallbackDragActive() const noexcept { return m_fallbackActive; }
@@ -57,6 +58,8 @@ namespace winrings
             SlotKind kind = SlotKind::App;
             std::wstring label;
             std::wstring pathOrUrl;
+            std::wstring arguments;
+            bool runAsAdmin = false;
             POINT screenPt{};
         };
 
@@ -93,6 +96,8 @@ namespace winrings
         SlotKind m_fallbackKind = SlotKind::App;
         std::wstring m_fallbackLabel;
         std::wstring m_fallbackPathOrUrl;
+        std::wstring m_fallbackArguments;
+        bool m_fallbackRunAsAdmin = false;
         SnapZone m_previewZone = SnapZone::None;
         HMONITOR m_previewMon = nullptr;
 

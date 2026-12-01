@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <array>
 #include <functional>
+#include <string>
 
 #include "../shared/WinRingsConfig.h"
 
@@ -15,22 +16,24 @@ namespace winrings
         {
             std::function<bool()> isRingOpen;
             std::function<bool()> isRingLockedOpen;
+            std::function<bool()> isTrayPreviewOpen;
             std::function<bool()> isRingDragActive;
             std::function<bool(POINT screenPt)> isPointInOverlay;
             std::function<double()> getOverlayDpiScale;
+            std::function<std::wstring()> getActiveProfileId;
             std::function<bool(POINT screenPt, bool isKeyboard)> shouldProcessInput;
-            std::function<void(int screenX, int screenY)> onTriggerPressed;
+            std::function<void(int screenX, int screenY, const std::wstring& profileId)> onTriggerPressed;
             std::function<void(int screenX, int screenY, bool isTap)> onTriggerReleased;
             std::function<void()> onDoubleTapLastApp;
             std::function<void(int screenX, int screenY)> onMouseMoved;
             std::function<void(int wheelDelta)> onMouseWheel;
             std::function<void()> onCancelRequested;
-            std::function<void()> onToggleRequested;
+            std::function<void(const std::wstring& profileId)> onToggleRequested;
             std::function<void()> onCommitRequested;
             std::function<void(int stepDelta)> onArrowStep;
             std::function<void(wchar_t ch)> onFilterChar;
             std::function<void()> onFilterBackspace;
-            std::function<void()> onUserPointerDelta;
+            std::function<void(POINT screenPt)> onUserPointerDelta;
             std::function<void()> onDirectSwitchStep;
             std::function<void()> onDirectSwitchCommit;
             std::function<bool(UINT msg)> shouldSuppressTouchpadMouse;
@@ -56,6 +59,7 @@ namespace winrings
         bool IsSuspended() const noexcept { return m_suspended; }
         bool AreHooksInstalled() const noexcept { return m_keyboardHook != nullptr && m_mouseHook != nullptr; }
         ULONGLONG LastMouseHookTick() const noexcept { return m_lastMouseHookTick; }
+        ULONGLONG LastKeyboardHookTick() const noexcept { return m_lastKeyboardHookTick; }
         void UpdateCachedDpiScale(double dpiScale) noexcept;
         void ResetShakeState() noexcept;
         void ResetTransientState() noexcept;
@@ -65,23 +69,33 @@ namespace winrings
         {
             ULONGLONG tickMs = 0;
             double ampPx = 0.0;
+            POINT startPt{};
             POINT endPt{};
+            double stepPx = 0.0;
         };
+
         static LRESULT CALLBACK KeyboardHookProc(int code, WPARAM wp, LPARAM lp);
         static LRESULT CALLBACK MouseHookProc(int code, WPARAM wp, LPARAM lp);
 
         LRESULT HandleKeyboard(int code, WPARAM wp, LPARAM lp);
         LRESULT HandleMouse(int code, WPARAM wp, LPARAM lp);
 
-        bool IsConfiguredMouseDown(UINT msg, DWORD mouseData) const noexcept;
-        bool IsConfiguredMouseUp(UINT msg, DWORD mouseData) const noexcept;
-        bool IsHotkeyMatch(DWORD vkCode) const noexcept;
-        bool IsHotkeyModifierVk(DWORD vkCode) const noexcept;
+        bool AreModifiersExact(UINT requiredMods, UINT ignoreModVk = 0) const noexcept;
+        int FindMatchingKeyChord(DWORD rawVk, bool allowExtraShift = false) const noexcept;
+        bool ResolveSoloModifierBinding(DWORD rawVk, TriggerBinding& outBinding) const noexcept;
+        int FindMatchingMouseTrigger(UINT msg, DWORD mouseData, bool& outIsUp) const noexcept;
+        int FindRightLeftChordTrigger() const noexcept;
         bool IsDirectSwitchMatch(DWORD vkCode) const noexcept;
         bool IsDirectSwitchModifierVk(DWORD vkCode) const noexcept;
-        static void SendDummyMaskKey(bool includeLWinUp = false) noexcept;
+        bool IsKeyPartOfActiveBinding(DWORD normVk) const noexcept;
+        bool IsSameOpenProfile(const std::wstring& triggerProf) const noexcept;
+        bool IsWinKeyHeld() const noexcept;
+        static void InjectModifierMaskTap() noexcept;
+        bool IsDoubleTapAllowed(const std::wstring& profileId) const noexcept;
+        bool CheckAndConsumeDoubleTap(LONGLONG nowQpc, const std::wstring& profileId) noexcept;
+        bool TryConsumeDoubleTapOnPress(const std::wstring& profileId) noexcept;
 
-        void StartTrigger(bool mouseTrigger);
+        void StartTrigger(bool mouseTrigger, const TriggerBinding& binding);
         void EndTrigger();
 
         SwitcherConfig m_config;
@@ -92,12 +106,20 @@ namespace winrings
         bool m_suspended = false;
         bool m_triggerHeld = false;
         bool m_mouseTrigger = false;
+        bool m_dismissedLockedOnPress = false;
+        TriggerBinding m_activeBinding{};
+
+        bool m_soloModCandidate = false;
+        UINT m_soloModVk = 0;
+        bool m_soloModChorded = false;
+        std::wstring m_soloModProfileId;
+        bool m_winKeyDown = false;
+        LONGLONG m_winKeyDownQpc = 0;
+        bool m_directSwitchActive = false;
+
         bool m_rightButtonDown = false;
         bool m_chordActive = false;
         bool m_outsideClickPending = false;
-        bool m_winKeyDown = false;
-        bool m_winComboUsed = false;
-        bool m_directSwitchActive = false;
         double m_cachedDpiScale = 1.0;
         ULONGLONG m_lastMouseHookTick = 0;
         ULONGLONG m_lastKeyboardHookTick = 0;
@@ -115,6 +137,7 @@ namespace winrings
 
         LONGLONG m_triggerDownQpc = 0;
         LONGLONG m_lastTapQpc = 0;
+        std::wstring m_lastTapProfileId;
         LONGLONG m_qpcFreq = 1;
         POINT m_triggerOrigin{};
         POINT m_outsideClickOrigin{};

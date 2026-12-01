@@ -29,6 +29,7 @@ namespace winrings
         constexpr UINT kMsgMediaUpdated = WM_APP + 501;
         constexpr UINT kMsgExternalWheel = WM_APP + 502;
         constexpr UINT kMsgTouchpadWheel = WM_APP + 503;
+        constexpr UINT kMsgFullscreenCheck = WM_APP + 504;
 
         constexpr UINT_PTR kTimerExpand = 1;
         constexpr UINT_PTR kTimerVolumeHide = 2;
@@ -58,19 +59,16 @@ namespace winrings
 
         double QueryPrimaryMonitorDpiScale(HMONITOR hMon) noexcept
         {
-            if (HMODULE shcore = LoadLibraryW(L"shcore.dll"))
+            static const GetDpiForMonitorFn pGetDpiForMonitor = []() noexcept -> GetDpiForMonitorFn {
+                HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                return shcore ? reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor")) : nullptr;
+            }();
+
+            if (pGetDpiForMonitor && hMon)
             {
-                auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
-                if (fn)
-                {
-                    UINT dx = 96, dy = 96;
-                    if (SUCCEEDED(fn(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 72)
-                    {
-                        FreeLibrary(shcore);
-                        return static_cast<double>(dx) / 96.0;
-                    }
-                }
-                FreeLibrary(shcore);
+                UINT dx = 96, dy = 96;
+                if (SUCCEEDED(pGetDpiForMonitor(hMon, 0 /* MDT_EFFECTIVE_DPI */, &dx, &dy)) && dx >= 72)
+                    return static_cast<double>(dx) / 96.0;
             }
             const UINT sysDpi = GetDpiForSystem();
             return sysDpi >= 72 ? (static_cast<double>(sysDpi) / 96.0) : 1.0;
@@ -89,7 +87,7 @@ namespace winrings
             if (!targetTop || !baseBelow || targetTop == baseBelow)
                 return false;
             HWND cur = GetWindow(baseBelow, GW_HWNDPREV);
-            for (int step = 0; cur && step < 96; ++step)
+            for (int step = 0; cur && step < 256; ++step)
             {
                 if (cur == targetTop)
                     return true;
@@ -187,6 +185,8 @@ namespace winrings
         }
     } // namespace
 
+    std::atomic<MediaIsland*> MediaIsland::s_instance{ nullptr };
+
     MediaIsland::~MediaIsland()
     {
         Shutdown();
@@ -199,9 +199,16 @@ namespace winrings
         m_config = cfg;
         m_callbacks = std::move(callbacks);
         m_stopping.store(false, std::memory_order_release);
+        m_isShown = false;
+        m_needTopmostAssert = true;
+        m_fsCheckPending.store(false, std::memory_order_release);
+        s_instance.store(this, std::memory_order_release);
 
         if (!CreateRenderFactories())
+        {
+            Shutdown();
             return false;
+        }
 
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc = WndProc;
@@ -219,7 +226,10 @@ namespace winrings
             0, 0, 220, 24,
             nullptr, nullptr, m_module, this);
         if (!m_hwnd)
+        {
+            Shutdown();
             return false;
+        }
 
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         m_wakeEvent = CreateEventW(nullptr, FALSE, TRUE, nullptr);
@@ -236,6 +246,8 @@ namespace winrings
             return false;
         }
 
+        SyncFullscreenWinEventHooks();
+
         ShellDiagLog(L"MediaIsland", L"Init enabled=%d pos=%s fs=%s offset=%d",
             cfg.mediaIslandEnabled ? 1 : 0, ToString(cfg.mediaIslandPos),
             ToString(cfg.mediaIslandFullscreenMode), cfg.mediaIslandOffsetXPct);
@@ -246,8 +258,10 @@ namespace winrings
     void MediaIsland::UpdateConfig(const SwitcherConfig& cfg)
     {
         m_config = cfg;
+        m_needTopmostAssert = true;
         if (!cfg.mediaIslandHoverExpand)
             m_expanded = false;
+        SyncFullscreenWinEventHooks();
         if (m_wakeEvent)
             SetEvent(m_wakeEvent);
         UpdateWindowBoundsAndRender();
@@ -256,6 +270,9 @@ namespace winrings
     void MediaIsland::Shutdown()
     {
         m_stopping.store(true, std::memory_order_release);
+        MediaIsland* expectedSelf = this;
+        s_instance.compare_exchange_strong(expectedSelf, nullptr, std::memory_order_acq_rel);
+        UnhookFullscreenWinEvents();
         if (m_stopEvent)
             SetEvent(m_stopEvent);
         if (m_workerThread)
@@ -288,6 +305,7 @@ namespace winrings
             UnregisterClassW(kIslandClass, m_module);
             m_classRegistered = false;
         }
+        ReleaseCachedBackbuffer();
         ReleaseRenderFactories();
         m_callbacks = {};
         m_expanded = false;
@@ -309,10 +327,15 @@ namespace winrings
         m_draggingPos = false;
         m_fullscreenTimerRunning = false;
         m_lastFullscreenHide = false;
+        m_isShown = false;
+        m_needTopmostAssert = true;
+        m_fsCheckPending.store(false, std::memory_order_release);
     }
 
     void MediaIsland::OnTaskbarVisibilityChanged(bool taskbarHidden)
     {
+        if (m_taskbarHidden && !taskbarHidden)
+            m_needTopmostAssert = true;
         m_taskbarHidden = taskbarHidden;
         UpdateWindowBoundsAndRender();
     }
@@ -324,6 +347,7 @@ namespace winrings
 
     void MediaIsland::RefreshLayoutAndVisibility()
     {
+        m_needTopmostAssert = true;
         UpdateWindowBoundsAndRender();
     }
 
@@ -416,6 +440,150 @@ namespace winrings
         m_dwriteFactory.Reset();
         m_dcTarget.Reset();
         m_d2dFactory.Reset();
+    }
+
+    void MediaIsland::ReleaseCachedBackbuffer() noexcept
+    {
+        if (m_cachedMemDc)
+        {
+            if (m_cachedOldBmp)
+            {
+                SelectObject(m_cachedMemDc, m_cachedOldBmp);
+                m_cachedOldBmp = nullptr;
+            }
+            DeleteDC(m_cachedMemDc);
+            m_cachedMemDc = nullptr;
+        }
+        if (m_cachedDib)
+        {
+            DeleteObject(m_cachedDib);
+            m_cachedDib = nullptr;
+        }
+        m_cachedDibBits = nullptr;
+        m_cachedDibW = 0;
+        m_cachedDibH = 0;
+    }
+
+    bool MediaIsland::EnsureCachedBackbuffer(HDC screenDc, int widthPx, int heightPx) noexcept
+    {
+        if (!screenDc || widthPx <= 0 || heightPx <= 0)
+            return false;
+
+        if (m_cachedMemDc && m_cachedDib && m_cachedDibBits &&
+            m_cachedDibW == widthPx && m_cachedDibH == heightPx)
+        {
+            return true;
+        }
+
+        ReleaseCachedBackbuffer();
+
+        HDC memDc = CreateCompatibleDC(screenDc);
+        if (!memDc)
+            return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = widthPx;
+        bmi.bmiHeader.biHeight = -heightPx;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib || !bits)
+        {
+            if (dib)
+                DeleteObject(dib);
+            DeleteDC(memDc);
+            return false;
+        }
+
+        m_cachedOldBmp = SelectObject(memDc, dib);
+        m_cachedMemDc = memDc;
+        m_cachedDib = dib;
+        m_cachedDibBits = bits;
+        m_cachedDibW = widthPx;
+        m_cachedDibH = heightPx;
+        return true;
+    }
+
+    void CALLBACK MediaIsland::FullscreenWinEventProc(
+        HWINEVENTHOOK, DWORD event, HWND hwnd,
+        LONG idObject, LONG idChild, DWORD, DWORD) noexcept
+    {
+        if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_OBJECT_LOCATIONCHANGE)
+            return;
+        if (!hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF)
+            return;
+
+        MediaIsland* self = s_instance.load(std::memory_order_acquire);
+        if (!self || self->m_stopping.load(std::memory_order_acquire))
+            return;
+
+        HWND islandHwnd = self->m_hwnd;
+        if (!islandHwnd || !IsWindow(islandHwnd))
+            return;
+
+        if (!self->m_config.mediaIslandEnabled ||
+            self->m_config.mediaIslandFullscreenMode == MediaIslandFullscreenMode::NeverHide)
+        {
+            return;
+        }
+
+        if (hwnd != GetForegroundWindow())
+            return;
+
+        if (!self->m_fsCheckPending.exchange(true, std::memory_order_acq_rel))
+        {
+            if (!PostMessageW(islandHwnd, kMsgFullscreenCheck, 0, 0))
+                self->m_fsCheckPending.store(false, std::memory_order_release);
+        }
+    }
+
+    void MediaIsland::SyncFullscreenWinEventHooks()
+    {
+        const bool wantHooks =
+            !m_stopping.load(std::memory_order_acquire) &&
+            m_hwnd &&
+            IsWindow(m_hwnd) &&
+            m_config.mediaIslandEnabled &&
+            m_config.mediaIslandFullscreenMode != MediaIslandFullscreenMode::NeverHide;
+
+        if (!wantHooks)
+        {
+            UnhookFullscreenWinEvents();
+            return;
+        }
+
+        if (!m_fgWinEventHook)
+        {
+            m_fgWinEventHook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                nullptr, FullscreenWinEventProc,
+                0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+        if (!m_locWinEventHook)
+        {
+            m_locWinEventHook = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                nullptr, FullscreenWinEventProc,
+                0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        }
+    }
+
+    void MediaIsland::UnhookFullscreenWinEvents() noexcept
+    {
+        if (m_fgWinEventHook)
+        {
+            UnhookWinEvent(m_fgWinEventHook);
+            m_fgWinEventHook = nullptr;
+        }
+        if (m_locWinEventHook)
+        {
+            UnhookWinEvent(m_locWinEventHook);
+            m_locWinEventHook = nullptr;
+        }
     }
 
     DWORD WINAPI MediaIsland::WorkerThreadProc(void* param)
@@ -772,12 +940,21 @@ namespace winrings
             snap = m_snapshot;
         }
 
-        const bool wantFsPoll = m_config.mediaIslandEnabled && snap.hasSession && !m_taskbarHidden &&
-            m_config.mediaIslandFullscreenMode != MediaIslandFullscreenMode::NeverHide &&
-            !(m_config.mediaIslandHideWhenPaused && !snap.isPlaying);
+        const bool fsHide = ShouldHideForFullscreen();
+        m_lastFullscreenHide = fsHide;
+        const bool shouldShow =
+            m_config.mediaIslandEnabled &&
+            !m_taskbarHidden &&
+            snap.hasSession &&
+            !(m_config.mediaIslandHideWhenPaused && !snap.isPlaying) &&
+            !fsHide;
+
+        const bool wantFsPoll =
+            shouldShow &&
+            m_config.mediaIslandFullscreenMode != MediaIslandFullscreenMode::NeverHide;
         if (wantFsPoll && !m_fullscreenTimerRunning)
         {
-            SetTimer(m_hwnd, kTimerFullscreenPoll, 350, nullptr);
+            SetTimer(m_hwnd, kTimerFullscreenPoll, 1000, nullptr);
             m_fullscreenTimerRunning = true;
         }
         else if (!wantFsPoll && m_fullscreenTimerRunning)
@@ -786,19 +963,25 @@ namespace winrings
             m_fullscreenTimerRunning = false;
         }
 
-        const bool fsHide = ShouldHideForFullscreen();
-        m_lastFullscreenHide = fsHide;
-        if (!m_config.mediaIslandEnabled || m_taskbarHidden || !snap.hasSession ||
-            (m_config.mediaIslandHideWhenPaused && !snap.isPlaying) || fsHide)
+        if (!shouldShow)
         {
             m_expanded = false;
             m_draggingPos = false;
+            m_mouseTracked = false;
+            m_hoveredBtn = -1;
+            KillTimer(m_hwnd, kTimerExpand);
             if (m_marqueeTimerRunning && m_hwnd && IsWindow(m_hwnd))
             {
                 KillTimer(m_hwnd, kTimerMarquee);
                 m_marqueeTimerRunning = false;
             }
-            ShowWindow(m_hwnd, SW_HIDE);
+            if (m_isShown || IsWindowVisible(m_hwnd))
+            {
+                ShowWindow(m_hwnd, SW_HIDE);
+                m_isShown = false;
+            }
+            m_needTopmostAssert = true;
+            ReleaseCachedBackbuffer();
             return;
         }
         if (!m_config.mediaIslandHoverExpand)
@@ -964,35 +1147,16 @@ namespace winrings
         HDC screenDc = GetDC(nullptr);
         if (!screenDc)
             return;
-        HDC memDc = CreateCompatibleDC(screenDc);
-        if (!memDc)
+        if (!EnsureCachedBackbuffer(screenDc, widthPx, heightPx))
         {
             ReleaseDC(nullptr, screenDc);
             return;
         }
+        std::memset(m_cachedDibBits, 0, static_cast<size_t>(widthPx) * heightPx * 4u);
 
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = widthPx;
-        bmi.bmiHeader.biHeight = -heightPx;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        HBITMAP dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!dib || !bits)
-        {
-            if (dib) DeleteObject(dib);
-            DeleteDC(memDc);
-            ReleaseDC(nullptr, screenDc);
-            return;
-        }
-        std::memset(bits, 0, static_cast<size_t>(widthPx) * heightPx * 4u);
-        HGDIOBJ oldBmp = SelectObject(memDc, dib);
-
+        bool layeredUpdated = false;
         const RECT bindRc{ 0, 0, widthPx, heightPx };
-        if (SUCCEEDED(m_dcTarget->BindDC(memDc, &bindRc)))
+        if (SUCCEEDED(m_dcTarget->BindDC(m_cachedMemDc, &bindRc)))
         {
             EnsureThumbBitmap(snap);
 
@@ -1304,10 +1468,8 @@ namespace winrings
             const HRESULT hrEnd = m_dcTarget->EndDraw();
             if (hrEnd == D2DERR_RECREATE_TARGET)
             {
-                SelectObject(memDc, oldBmp);
-                DeleteObject(dib);
-                DeleteDC(memDc);
                 ReleaseDC(nullptr, screenDc);
+                ReleaseCachedBackbuffer();
                 ReleaseRenderFactories();
                 CreateRenderFactories();
                 return;
@@ -1317,16 +1479,19 @@ namespace winrings
             SIZE sz{ widthPx, heightPx };
             POINT ptSrc{ 0, 0 };
             BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-            UpdateLayeredWindow(m_hwnd, screenDc, &ptDst, &sz, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
+            UpdateLayeredWindow(m_hwnd, screenDc, &ptDst, &sz, m_cachedMemDc, &ptSrc, 0, &bf, ULW_ALPHA);
+            layeredUpdated = true;
         }
 
-        SelectObject(memDc, oldBmp);
-        DeleteObject(dib);
-        DeleteDC(memDc);
         ReleaseDC(nullptr, screenDc);
 
-        SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (layeredUpdated && (!m_isShown || m_needTopmostAssert))
+        {
+            SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            m_isShown = true;
+            m_needTopmostAssert = false;
+        }
     }
 
     int MediaIsland::HitTestControl(POINT clientPt) const noexcept
@@ -1477,14 +1642,24 @@ namespace winrings
             UpdateWindowBoundsAndRender();
             return 0;
 
+        case kMsgFullscreenCheck:
+            m_fsCheckPending.store(false, std::memory_order_release);
+            if (ShouldHideForFullscreen() != m_lastFullscreenHide)
+                UpdateWindowBoundsAndRender();
+            return 0;
+
         case WM_DISPLAYCHANGE:
         case WM_DPICHANGED:
+            m_needTopmostAssert = true;
             UpdateWindowBoundsAndRender();
             return 0;
 
         case WM_POWERBROADCAST:
             if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMECRITICAL)
+            {
+                m_needTopmostAssert = true;
                 UpdateWindowBoundsAndRender();
+            }
             return TRUE;
 
         case WM_LBUTTONDOWN:

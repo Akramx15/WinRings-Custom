@@ -7,7 +7,6 @@
 #define WINRINGS_PRODUCT_NAME_A             "WinRings"
 #define WINRINGS_HOST_FILENAME_W            L"WinRingsHost.exe"
 #define WINRINGS_SHELL_FILENAME_W           L"WinRingsShell.dll"
-#define WINRINGS_TOOLS_FILENAME_W           L"WinRingsTools.exe"
 #define WINRINGS_SETUP_FILENAME_W           L"WinRingsSetup.exe"
 
 #define WINRINGS_HOST_WINDOW_CLASS_W        L"WinRings.Host.Window.v1"
@@ -30,12 +29,12 @@
 #define WINRINGS_GET_API_EXPORT_A           "WinRings_GetApi"
 #define WINRINGS_RUN_PREVIEW_EXPORT_A       "WinRings_RunPreview"
 
-#define WINRINGS_PRODUCT_VERSION_MAJOR      3
+#define WINRINGS_PRODUCT_VERSION_MAJOR      4
 #define WINRINGS_PRODUCT_VERSION_MINOR      0
-#define WINRINGS_PRODUCT_VERSION_PATCH      7
+#define WINRINGS_PRODUCT_VERSION_PATCH      0
 #define WINRINGS_PRODUCT_VERSION_BUILD      0
-#define WINRINGS_PRODUCT_VERSION_STR_A      "3.0.7.0"
-#define WINRINGS_PRODUCT_VERSION_STR_W      L"3.0.7.0"
+#define WINRINGS_PRODUCT_VERSION_STR_A      "4.0.0.0"
+#define WINRINGS_PRODUCT_VERSION_STR_W      L"4.0.0.0"
 
 // Private, unregistered COM class for Win11 XAML diagnostics site.
 inline constexpr CLSID WinRingsXamlDiagClass =

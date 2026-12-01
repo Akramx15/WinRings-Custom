@@ -42,6 +42,8 @@ namespace winrings
             LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
 
         bool AnyMonitorNeedsFix() const;
+        bool AnyMaximizedWindowNeedsRefit() const;
+        bool DoesCenteredPillNeedUpdate() const;
         void ApplyFullWorkArea(bool forceRefitMaximized = false);
         void RefitPushedMaximizedWindows();
         void RestoreDefaultWorkArea();

@@ -70,11 +70,19 @@ namespace winrings
         static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept;
         LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
+        static void CALLBACK FullscreenWinEventProc(
+            HWINEVENTHOOK hHook, DWORD event, HWND hwnd,
+            LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) noexcept;
+        void SyncFullscreenWinEventHooks();
+        void UnhookFullscreenWinEvents() noexcept;
+
         static DWORD WINAPI WorkerThreadProc(void* param);
         void WorkerLoop();
 
         bool CreateRenderFactories();
         void ReleaseRenderFactories();
+        bool EnsureCachedBackbuffer(HDC screenDc, int widthPx, int heightPx) noexcept;
+        void ReleaseCachedBackbuffer() noexcept;
 
         bool ShouldBeVisible(const MediaSnapshot& snap) const noexcept;
         bool ShouldHideForFullscreen() const noexcept;
@@ -112,7 +120,19 @@ namespace winrings
         int m_dragCurrentX = 0;
         bool m_fullscreenTimerRunning = false;
         bool m_lastFullscreenHide = false;
+        bool m_isShown = false;
+        bool m_needTopmostAssert = true;
+        std::atomic<bool> m_fsCheckPending{ false };
+        HWINEVENTHOOK m_fgWinEventHook = nullptr;
+        HWINEVENTHOOK m_locWinEventHook = nullptr;
         double m_dpiScale = 1.0;
+
+        HDC m_cachedMemDc = nullptr;
+        HBITMAP m_cachedDib = nullptr;
+        HGDIOBJ m_cachedOldBmp = nullptr;
+        void* m_cachedDibBits = nullptr;
+        int m_cachedDibW = 0;
+        int m_cachedDibH = 0;
 
         float m_marqueeOffset = 0.0f;
         float m_marqueeMaxOffset = 0.0f;
@@ -143,5 +163,7 @@ namespace winrings
 
         mutable std::mutex m_stateMutex;
         MediaSnapshot m_snapshot;
+
+        static std::atomic<MediaIsland*> s_instance;
     };
 } // namespace winrings

@@ -2,6 +2,33 @@
 
 All notable changes to **WinRings** are documented in this file.
 
+## [v4.0.0.0] - 2026-12-01 (Release 4.0 Custom — Unified Upstream v4.0.0 + Custom Fork + Post-Wake/Fullscreen/Game Fixes)
+
+### Added & Redesigned
+- **Unified 2-Binary Runtime Architecture (`WinRingsHost.exe` + `WinRingsShell.dll`):**
+  - Merged upstream **WinRings v4.0.0** (`9282f03`) into `WinRings-Custom`: deleted `src/tools/` (`WinRingsTools.exe`, `SettingsDialog.*`) and embedded the rebuilt Handy-style native Direct2D 1.1 **Settings UI** directly inside `WinRingsHost.exe` (`src/host/SettingsWindow.h/.cpp`, `201 RCDATA winrings_logo.png`, blue twin-ring tray icon, clickable `Active`/`Paused` footer pill, `0%` GPU idle + working-set trim on close).
+  - Updated `WinRingsSetup.exe` (`src/setup/WinRingsSetup.cpp/.rc`), `tools/Build-WinRings.ps1`, `tools/Deploy-WinRings.ps1`, and `tools/Test-WinRingsProduct.ps1` to a 2-payload SHA-256 architecture (`WinRingsHost.exe` + `WinRingsShell.dll`) with hot `.old.<tick>` upgrade support and automatic cleanup of legacy `WinRingsTools.exe` / `WinRingsTray` artifacts.
+- **Extended 5-Tab Settings UI & Live Delta IPC (`src/host/SettingsWindow.cpp`, `src/shared/WinRingsDeltaIpc.h`, `src/shared/SettingsLayoutMath.h`):**
+  - Kept upstream's **General** (up to 8 unified `TriggerBinding` entries + shortcut recorder + behavior toggles), **Appearance** (plus custom **Selection Indicator** `GlowOnly`/`SectorWedge`/`PointerLine` and **Disable Ring Blur (Fast Mode)**), and expandable **Profiles** (`default`, built-in **SMenu**, custom profiles, `+`/rename/reset/delete, `hiddenFromRing` search-only pins, `runAsAdmin`, `arguments`).
+  - Added full-width **Top Bar & Island** (`SettingsTab::TopBarIsland`) and **Gestures & Snap** (`SettingsTab::GesturesSnap`) tabs covering every custom Top Minimal Bar, `FullWorkArea`, `MediaIsland`, Mouse Shake, Hot Corner, Direct Switch, Touchpad HID, and Drag-to-Snap setting with live save + `DeltaOp::ReloadFromDisk` / `WINRINGS_HOST_CTRL_OPEN_UI` sync.
+- **Multi-Profile Config v6 & Seamless v3 -> v6 Migration (`src/shared/WinRingsConfig.h/.cpp`):**
+  - Migrates v3 `config.json` seamlessly into v6 + standalone `profiles/*.json`: preserves all `pinnedSlots` in `default`, adds built-in `SMenu`, synthesizes `SoloModifier(VK_LWIN)` when `winKeyTrigger = true` without double-firing `VK_LWIN`, maps `DarkWood` + `disableRingBlur = true` to `SurfaceTexture::PureMatte`, and preserves every custom fork field across round-trips.
+- **Upstream `SurfaceTexture`, `ContextFlyout` & Cross-Process Hit-Region Engine (`src/shell/RingOverlay.*`, `src/shell/ContextFlyout.*`, `src/shell/SlotModel.*`, `src/shell/WindowTracker.*`):**
+  - Runtime switching across `A4SAcrylic` (`WcaDualHwnd`), `TaskbarGlass` (`TaskbarComposition`), and `PureMatte` (`MatteDComp`, also forced by `disableRingBlur`), kernel-enforced `SetWindowRgn` active hit clipping (`UpdateOverlayHitRegion`), `RepositionTo` live preview stage tracking, Direct2D `ContextFlyout`, `hiddenFromRing` search ranking (`ScoreSlotAliases`), and Search Arc right-click actions (`Open`, `Run as Administrator`, `Open File Location`, `Pin`/`Unpin`).
+- **Expanded Deterministic Test Suite (`tests/WinRingsTests.cpp`):**
+  - Merged all upstream v4.0.0 tests (`TestPerProfileConfigFiles`, `TestPointerGlideSafety`, `TestTriggerModelAndDeltaIpc`, `TestHiddenPinsSearchAndReorderMapping`, `TestSettingsStageAndPreviewMath`) with all custom v3.0.7.0 tests (`TestClockFormat`, `TestSnapEdgeClassification`, `TestTopBarClampAndSearchPin`, `TestAdminBridgeDecisionAndPayload`, `TestMaximizedRefitGeometry`) plus new tests for `ShouldOverrideWorkAreaToFullMonitor`, `ShouldSkipRefitForFullscreenWindow`, `ShouldSuppressGameMouseGesture`, `IsLikelyCursorWarpOscillation`, `WinRingsDeltaPacket` (`disableRingBlur` + `selectionIndicator`), and full Akram v3 -> v6 migration.
+
+### Bug Fixes
+- **Bug #1 — Eliminated Sleep/Wake ~3s Maximized Window Bounce (`src/shell/FullWorkAreaCtrl.cpp`, `src/shell/TopBarHook.cpp`, `src/shell/ShellController.cpp`, `src/shared/SlotMatching.h`):**
+  - Implemented a CFG-safe PE `IMAGE_DIRECTORY_ENTRY_IMPORT` IAT hook on `SystemParametersInfoW` in `explorer.exe` and `Taskbar.dll` intercepting `SPI_SETWORKAREA` via `ShouldOverrideWorkAreaToFullMonitor` (short-circuiting `rcWork == rcMonitor` or promoting partial insets to `rcMonitor`, with clean `ScopedSpiBypass` on shutdown).
+  - Skipped true fullscreen windows via `ShouldSkipRefitForFullscreenWindow`, removed redundant pre-refit `WM_SETTINGCHANGE` broadcasts, guarded `ApplyCenteredPill`/`TrayWinEventProc`/`VerifyRegionOnly` against fullscreen windows, converged `TopBarHook::ApplyOnTaskbarUiThread`, and coalesced `TriggerImmediateTopBarWakeSync` (`150 ms`) with two calm drift-gated verify passes (`+180 ms`, `+600 ms`).
+- **Bug #2 — Fixed Fullscreen YouTube Resize Glitch & `MediaIsland` 22Hz Overhead (`src/shell/MediaIsland.h/.cpp`):**
+  - Added `SetWinEventHook` (`EVENT_SYSTEM_FOREGROUND`, `EVENT_OBJECT_LOCATIONCHANGE`) for `0 ms` fullscreen hide/restore with a relaxed `1000 ms` fallback timer killed when hidden; gated `SetWindowPos(HWND_TOPMOST)` strictly on `!m_isShown || m_needTopmostAssert` so 45ms marquee/volume updates call only `UpdateLayeredWindow`; cached `shcore.dll` `GetDpiForMonitor` once; and cached the GDI DIB backbuffer across frames.
+- **Bug #3 — Fixed False Mouse Shake & Hot Corner Triggers in Minecraft / 3D Games (`src/shared/SlotMatching.h`, `src/shell/InputEngine.cpp`, `src/shell/GestureEngine.*`, `src/shell/ShellController.cpp`, `src/host/WinRingsHost.cpp`):**
+  - Added `IsLikelyCursorWarpOscillation` in `WH_MOUSE_LL` (zero Win32 API calls per pixel) to reject `SetCursorPos`-style center recentering warps, and `GestureEngine::IsGameOrFullscreenCursorCaptured` (`ShouldSuppressGameMouseGesture` checking D3D/presentation state, hidden/null cursor, sub-monitor `ClipCursor`, and borderless/above-taskbar fullscreen while preserving normal `IsZoomed` caption windows under `FullWorkArea`). Keyboard hotkeys and mouse button triggers stay active in games.
+
+---
+
 ## [v3.0.0] - 2026-11-22 (Release 3.0 — Pure Radial Switcher & Interactive Drag-and-Drop)
 
 ### Added

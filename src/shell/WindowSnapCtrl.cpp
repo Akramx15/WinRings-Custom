@@ -32,14 +32,13 @@ namespace winrings
         {
             if (mon)
             {
-                if (HMODULE shcore = GetModuleHandleW(L"shcore.dll"))
+                static auto fn = reinterpret_cast<GetDpiForMonitorFn>(
+                    GetProcAddress(LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "GetDpiForMonitor"));
+                if (fn)
                 {
-                    if (auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor")))
-                    {
-                        UINT dx = 96, dy = 96;
-                        if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx >= 72)
-                            return static_cast<double>(dx) / 96.0;
-                    }
+                    UINT dx = 96, dy = 96;
+                    if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx >= 72)
+                        return static_cast<double>(dx) / 96.0;
                 }
             }
             return 1.0;
@@ -345,7 +344,8 @@ namespace winrings
         ShellDiagLog(L"Snap", L"LiveMove started hwnd=0x%p size=%dx%d", targetHwnd, winW, winH);
     }
 
-    void WindowSnapCtrl::BeginClosedAppDrag(SlotKind kind, std::wstring label, std::wstring pathOrUrl, POINT cursorPt)
+    void WindowSnapCtrl::BeginClosedAppDrag(SlotKind kind, std::wstring label, std::wstring pathOrUrl, POINT cursorPt,
+        std::wstring arguments, bool runAsAdmin)
     {
         if (!m_initialized)
             return;
@@ -360,6 +360,8 @@ namespace winrings
             m_fallbackKind = kind;
             m_fallbackLabel = std::move(label);
             m_fallbackPathOrUrl = std::move(pathOrUrl);
+            m_fallbackArguments = std::move(arguments);
+            m_fallbackRunAsAdmin = runAsAdmin;
             OnFallbackDragRelease(cursorPt);
             return;
         }
@@ -370,6 +372,8 @@ namespace winrings
         m_fallbackKind = kind;
         m_fallbackLabel = std::move(label);
         m_fallbackPathOrUrl = std::move(pathOrUrl);
+        m_fallbackArguments = std::move(arguments);
+        m_fallbackRunAsAdmin = runAsAdmin;
         m_pendingMovePt = cursorPt;
         if (m_previewHwnd)
             SetTimer(m_previewHwnd, kTimerDragWatchdog, 120, nullptr);
@@ -644,6 +648,8 @@ namespace winrings
         rel.kind = m_fallbackKind;
         rel.label = m_fallbackLabel;
         rel.pathOrUrl = m_fallbackPathOrUrl;
+        rel.arguments = m_fallbackArguments;
+        rel.runAsAdmin = m_fallbackRunAsAdmin;
         rel.screenPt = screenPt;
 
         CancelActiveDrag();
@@ -701,7 +707,7 @@ namespace winrings
 
         const std::wstring launchTarget = (rel.kind == SlotKind::RecycleBin) ? L"shell:RecycleBinFolder" : rel.pathOrUrl;
         if (!launchTarget.empty())
-            SlotModel::LaunchPathOrUrl(launchTarget);
+            SlotModel::LaunchPathOrUrl(launchTarget, rel.arguments, rel.runAsAdmin);
 
         if (m_previewHwnd)
             SetTimer(m_previewHwnd, kTimerPendingExpire, 6000, nullptr);
@@ -723,6 +729,8 @@ namespace winrings
         m_fallbackTargetHwnd = nullptr;
         m_fallbackLabel.clear();
         m_fallbackPathOrUrl.clear();
+        m_fallbackArguments.clear();
+        m_fallbackRunAsAdmin = false;
         m_movePosted = false;
         m_moveFlushPending = false;
         m_hasAppliedMovePt = false;

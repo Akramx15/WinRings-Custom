@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "../shared/RadialMath.h"
+#include "../shared/SlotMatching.h"
 
 namespace winrings
 {
@@ -40,11 +41,121 @@ namespace winrings
             }
             return false;
         }
+
+        bool IsWindowAboveInZOrder(HWND targetTop, HWND baseBelow) noexcept
+        {
+            if (!targetTop || !baseBelow || targetTop == baseBelow)
+                return false;
+            HWND cur = GetWindow(baseBelow, GW_HWNDPREV);
+            for (int step = 0; cur && step < 512; ++step)
+            {
+                if (cur == targetTop)
+                    return true;
+                cur = GetWindow(cur, GW_HWNDPREV);
+            }
+            return false;
+        }
     } // namespace
 
     GestureEngine::~GestureEngine()
     {
         Shutdown();
+    }
+
+    bool GestureEngine::IsGameOrFullscreenCursorCaptured(bool suppressEnabled) noexcept
+    {
+        if (!suppressEnabled)
+            return false;
+
+        bool isD3dOrPresentation = false;
+        QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+        if (SUCCEEDED(SHQueryUserNotificationState(&quns)))
+        {
+            isD3dOrPresentation =
+                (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE);
+        }
+
+        bool cursorHiddenOrNull = false;
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (GetCursorInfo(&ci))
+        {
+            cursorHiddenOrNull = ((ci.flags & CURSOR_SHOWING) == 0) || (ci.hCursor == nullptr);
+        }
+
+        const HWND fg = GetForegroundWindow();
+        const bool fgValidWindow = (fg != nullptr && IsWindow(fg) && IsWindowVisible(fg) && !IsIconic(fg));
+        HMONITOR fgMon = fgValidWindow
+            ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const bool hasMonInfo = (fgMon != nullptr && GetMonitorInfoW(fgMon, &mi) != FALSE);
+        const LONG monW = hasMonInfo ? (mi.rcMonitor.right - mi.rcMonitor.left) : 0;
+        const LONG monH = hasMonInfo ? (mi.rcMonitor.bottom - mi.rcMonitor.top) : 0;
+
+        bool cursorClippedToSubMonitor = false;
+        if (hasMonInfo && monW > 4 && monH > 4)
+        {
+            RECT clipRc{};
+            if (GetClipCursor(&clipRc) &&
+                clipRc.right > clipRc.left &&
+                clipRc.bottom > clipRc.top)
+            {
+                const LONG clipW = clipRc.right - clipRc.left;
+                const LONG clipH = clipRc.bottom - clipRc.top;
+                if (clipW < (monW - 4) || clipH < (monH - 4))
+                    cursorClippedToSubMonitor = true;
+            }
+        }
+
+        bool fgBorderlessFullscreen = false;
+        if (hasMonInfo && fgValidWindow)
+        {
+            wchar_t cls[128]{};
+            const int clsLen = GetClassNameW(fg, cls, _countof(cls));
+            const bool excludedClass = (clsLen <= 0) ||
+                _wcsicmp(cls, L"Progman") == 0 ||
+                _wcsicmp(cls, L"WorkerW") == 0 ||
+                _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+                _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+                _wcsnicmp(cls, L"WinRings.", 9) == 0;
+
+            RECT fgRc{};
+            if (!excludedClass && GetWindowRect(fg, &fgRc))
+            {
+                const bool coversMonitor =
+                    fgRc.left <= mi.rcMonitor.left + 2 &&
+                    fgRc.top <= mi.rcMonitor.top + 2 &&
+                    fgRc.right >= mi.rcMonitor.right - 2 &&
+                    fgRc.bottom >= mi.rcMonitor.bottom - 2;
+
+                if (coversMonitor)
+                {
+                    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+                    const bool hasCaptionStyle = (style & WS_CAPTION) != 0;
+                    const bool isZoomed = (IsZoomed(fg) != FALSE);
+
+                    bool isAboveTaskbar = false;
+                    if (HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr))
+                    {
+                        const HWND fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+                        isAboveTaskbar = IsWindowAboveInZOrder(fg, tb) ||
+                            (fgRoot != nullptr && fgRoot != fg && IsWindowAboveInZOrder(fgRoot, tb));
+                    }
+
+                    if (isAboveTaskbar || (!hasCaptionStyle && !isZoomed))
+                        fgBorderlessFullscreen = true;
+                }
+            }
+        }
+
+        return ShouldSuppressGameMouseGesture(
+            suppressEnabled,
+            isD3dOrPresentation,
+            cursorHiddenOrNull,
+            cursorClippedToSubMonitor,
+            fgBorderlessFullscreen);
     }
 
     bool GestureEngine::Initialize(HWND hwnd, const SwitcherConfig& cfg, Callbacks callbacks)
@@ -215,16 +326,7 @@ namespace winrings
             return true;
         }
 
-        if (m_config.shakeSuppressFullscreen)
-        {
-            QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-            if (SUCCEEDED(SHQueryUserNotificationState(&quns)))
-            {
-                if (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE)
-                    return true;
-            }
-        }
-        return false;
+        return IsGameOrFullscreenCursorCaptured(m_config.shakeSuppressFullscreen);
     }
 
     void GestureEngine::OnRawInput(LPARAM lParam)

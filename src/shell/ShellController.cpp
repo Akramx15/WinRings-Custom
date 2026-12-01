@@ -18,6 +18,7 @@
 #include "../shared/ElevationUtil.h"
 #include "../shared/WinRingsApi.h"
 #include "../shared/WinRingsConfig.h"
+#include "../shared/WinRingsDeltaIpc.h"
 #include "../shared/WinRingsIdentity.h"
 #include "AppIndex.h"
 #include "FullWorkAreaCtrl.h"
@@ -101,6 +102,85 @@ namespace winrings
         constexpr UINT kMsgPowerOrDisplayResume = WM_APP + 304;
         constexpr wchar_t kPreviewControlClassW[] = L"WinRings.Preview.Control.v1";
 
+        // Zero-bounce wake sync: duplicate wake/display/unlock notifications that arrive within
+        // kWakeSyncCoalesceMs are folded into a single immediate sync, followed by at most two calm
+        // verify passes that only re-apply TopBar / FullWorkArea when real drift is detected.
+        constexpr ULONGLONG kWakeSyncCoalesceMs = 150ull;
+        constexpr UINT kWakeVerifyDelaysMs[] = { 180u, 600u };
+
+        struct TaskbarStateSnapshot
+        {
+            bool valid = false;
+            bool visible = false;
+            bool xamlAttached = false;
+            bool hooked = false;
+            RECT rect{};
+        };
+
+        TaskbarStateSnapshot CaptureTaskbarState() noexcept
+        {
+            TaskbarStateSnapshot s{};
+            HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (tray && IsWindow(tray) && GetWindowRect(tray, &s.rect))
+            {
+                s.valid = true;
+                s.visible = IsWindowVisible(tray) != FALSE;
+            }
+            s.xamlAttached = XamlTaskbarCtrl::IsAttached();
+            s.hooked = TopBarHook::IsHooked();
+            return s;
+        }
+
+        bool HasTaskbarStateDrifted(const TaskbarStateSnapshot& before, const TaskbarStateSnapshot& now,
+            bool expectTopDocked) noexcept
+        {
+            if (!before.valid || !now.valid)
+                return before.valid != now.valid || !now.valid;
+            static constexpr LONG kTolPx = 2;
+            auto differs = [](LONG a, LONG b) noexcept { return (a > b ? a - b : b - a) > kTolPx; };
+            if (before.visible != now.visible ||
+                before.xamlAttached != now.xamlAttached ||
+                before.hooked != now.hooked ||
+                differs(before.rect.left, now.rect.left) ||
+                differs(before.rect.top, now.rect.top) ||
+                differs(before.rect.right, now.rect.right) ||
+                differs(before.rect.bottom, now.rect.bottom))
+            {
+                return true;
+            }
+            if (expectTopDocked && now.visible)
+            {
+                HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+                if (tray && IsWindow(tray))
+                {
+                    HMONITOR mon = MonitorFromWindow(tray, MONITOR_DEFAULTTOPRIMARY);
+                    MONITORINFO mi{ sizeof(mi) };
+                    if (GetMonitorInfoW(mon, &mi) && differs(now.rect.top, mi.rcMonitor.top))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        BOOL CALLBACK WorkAreaDriftMonitorProc(HMONITOR hMon, HDC, LPRECT, LPARAM lParam)
+        {
+            MONITORINFO mi{ sizeof(mi) };
+            if (GetMonitorInfoW(hMon, &mi) && !EqualRect(&mi.rcWork, &mi.rcMonitor))
+            {
+                *reinterpret_cast<BOOL*>(lParam) = TRUE;
+                return FALSE;
+            }
+            return TRUE;
+        }
+
+        // Mirror of FullWorkAreaCtrl::AnyMonitorNeedsFix() (private there) for the calm wake verify.
+        bool AnyMonitorNeedsFullWorkAreaFix() noexcept
+        {
+            BOOL needs = FALSE;
+            EnumDisplayMonitors(nullptr, nullptr, WorkAreaDriftMonitorProc, reinterpret_cast<LPARAM>(&needs));
+            return needs != FALSE;
+        }
+
         std::atomic<HWND> g_activeHostWindow{ nullptr };
         std::atomic<HWND> g_activeControlWindow{ nullptr };
         std::atomic<UINT_PTR> g_activeAttemptCookie{ 0 };
@@ -151,9 +231,21 @@ namespace winrings
             return path.substr(0, slash + 1) + fileName;
         }
 
-        void LaunchToolsExecutable(HMODULE mod, const std::wstring& args)
+        // v4: the standalone WinRingsTools.exe is gone. Settings live inside WinRingsHost.exe, so ask the
+        // running Host (possibly elevated; it allows this registered message through UIPI) to open its UI.
+        // Fallback: spawn "WinRingsHost.exe --settings", which forwards OPEN_UI to the single instance.
+        void RequestHostOpenSettings(HMODULE shellMod, HWND hostWindow)
         {
-            const std::wstring exe = ResolveSiblingPath(mod, WINRINGS_TOOLS_FILENAME_W);
+            if (hostWindow && IsWindow(hostWindow))
+            {
+                if (const UINT ctrlMsg = RegisterWindowMessageW(WINRINGS_HOST_CONTROL_MESSAGE_W))
+                {
+                    if (PostMessageW(hostWindow, ctrlMsg, WINRINGS_HOST_CTRL_OPEN_UI, 0))
+                        return;
+                }
+            }
+            const std::wstring args = L"--settings";
+            const std::wstring exe = ResolveSiblingPath(shellMod, WINRINGS_HOST_FILENAME_W);
             if (exe.empty())
                 return;
             std::wstring cmdLine = L"\"" + exe + L"\"";
@@ -206,6 +298,15 @@ namespace winrings
 
             int Run()
             {
+                if (HMODULE user32 = GetModuleHandleW(L"user32.dll"))
+                {
+                    using SetThreadDpiCtxFn = DPI_AWARENESS_CONTEXT (WINAPI*)(DPI_AWARENESS_CONTEXT);
+                    if (auto fn = reinterpret_cast<SetThreadDpiCtxFn>(
+                        GetProcAddress(user32, "SetThreadDpiAwarenessContext")))
+                    {
+                        fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                    }
+                }
                 const HRESULT hrOle = OleInitialize(nullptr);
 
                 m_statusMessage = RegisterWindowMessageW(WINRINGS_SHELL_STATUS_MESSAGE_W);
@@ -228,6 +329,9 @@ namespace winrings
                     if (SUCCEEDED(hrOle)) OleUninitialize();
                     return 1;
                 }
+                // Settings (WinRingsHost.exe, possibly elevated) streams WinRingsDeltaPacket via WM_COPYDATA.
+                ChangeWindowMessageFilterEx(m_controlHwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+                ChangeWindowMessageFilterEx(m_controlHwnd, m_commandMessage, MSGFLT_ALLOW, nullptr);
 
                 if (m_previewMode)
                 {
@@ -297,22 +401,45 @@ namespace winrings
                     return 0;
                 }
 
-                if (msg == m_commandMessage && !m_previewMode)
+                if (msg == WM_COPYDATA)
                 {
-                    switch (static_cast<UINT32>(wp))
+                    const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+                    if (cds && cds->dwData == WINRINGS_COPYDATA_DELTA_V1 &&
+                        cds->cbData == sizeof(WinRingsDeltaPacket) && cds->lpData)
+                    {
+                        WinRingsDeltaPacket pkt{};
+                        memcpy(&pkt, cds->lpData, sizeof(pkt));
+                        pkt.previewProfileId[_countof(pkt.previewProfileId) - 1] = L'\0';
+                        pkt.surfaceColor[_countof(pkt.surfaceColor) - 1] = L'\0';
+                        pkt.accentColor[_countof(pkt.accentColor) - 1] = L'\0';
+                        for (auto& t : pkt.triggers)
+                            t.profileId[_countof(t.profileId) - 1] = L'\0';
+                        return HandleDeltaPacket(pkt) ? TRUE : FALSE;
+                    }
+                    return FALSE;
+                }
+
+                if (msg == m_commandMessage)
+                {
+                    const UINT32 cmd = static_cast<UINT32>(wp);
+                    if (m_previewMode && cmd != WINRINGS_CMD_RELOAD_CONFIG &&
+                        cmd != WINRINGS_CMD_TOGGLE_RING && cmd != WINRINGS_CMD_QUERY_SHELL_STATE)
+                        return FALSE;
+
+                    switch (cmd)
                     {
                     case WINRINGS_CMD_TOGGLE_RING:
-                        if (m_armed)
+                        if (m_armed && !m_userPaused)
                             ToggleStickyRing();
                         return TRUE;
 
                     case WINRINGS_CMD_ADMIN_TOGGLE_RING:
-                        if (m_armed && (GetTickCount64() - m_lastRingToggleTick) >= 200ull)
+                        if (m_armed && !m_userPaused && (GetTickCount64() - m_lastRingToggleTick) >= 200ull)
                             ToggleStickyRing();
                         return TRUE;
 
                     case WINRINGS_CMD_OPEN_RING_AT:
-                        if (m_armed && !m_overlay.IsOpen())
+                        if (m_armed && !m_userPaused && !m_overlay.IsOpen())
                         {
                             POINT openPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
                             const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -323,7 +450,7 @@ namespace winrings
                         return TRUE;
 
                     case WINRINGS_CMD_DIRECT_SWITCH_STEP:
-                        if (m_armed)
+                        if (m_armed && !m_userPaused)
                             StepDirectSwitch();
                         return TRUE;
 
@@ -333,7 +460,7 @@ namespace winrings
                         return TRUE;
 
                     case WINRINGS_CMD_DOUBLE_TAP_LAST_APP:
-                        if (m_armed)
+                        if (m_armed && !m_userPaused)
                             SwitchToLastApp();
                         return TRUE;
 
@@ -353,8 +480,9 @@ namespace winrings
                         return TRUE;
 
                     case WINRINGS_CMD_REFRESH_INPUT:
-                        m_input.SetSuspended(false);
-                        m_input.ResetTransientState();
+                        m_input.SetSuspended(m_userPaused);
+                        if (!m_userPaused)
+                            m_input.ResetTransientState();
                         if (!m_input.AreHooksInstalled())
                             m_input.ReinstallHooks();
                         m_gestures.EnsureDeviceRegistration(true);
@@ -472,18 +600,37 @@ namespace winrings
                     }
                     if (wp == kWakeFollowUpTimerId && !m_previewMode)
                     {
-                        static constexpr UINT kWakeFollowUpDelaysMs[] = { 100u, 200u, 400u, 700u };
+                        // Calm verify pass (+180 ms, +600 ms after the coalesced immediate sync). Only
+                        // re-apply when the taskbar actually drifted or a monitor lost its full work area.
+                        KillTimer(hwnd, kWakeFollowUpTimerId);
                         if (m_armed)
                         {
-                            ApplyTopBarState(true);
-                            m_fullWorkArea.OnWakeOrUnlockImmediate();
-                            m_mediaIsland.RefreshLayoutAndVisibility();
+                            const TaskbarStateSnapshot now = CaptureTaskbarState();
+                            const bool expectTopDocked =
+                                m_config.topBarEnabled && m_config.topBarDockTop && !m_fullWorkArea.IsTaskbarHidden();
+                            const bool taskbarDrift = HasTaskbarStateDrifted(m_wakeTaskbarSnapshot, now, expectTopDocked) ||
+                                !now.xamlAttached ||
+                                (now.hooked && m_topBarHookAppliedGen != m_topBarDesiredGen);
+                            const bool workAreaDrift = m_config.fullWorkAreaEnabled && AnyMonitorNeedsFullWorkAreaFix();
+                            if (taskbarDrift)
+                                ApplyTopBarState(true);
+                            if (taskbarDrift || workAreaDrift)
+                            {
+                                m_fullWorkArea.OnWakeOrUnlockImmediate();
+                                m_mediaIsland.RefreshLayoutAndVisibility();
+                            }
+                            ShellDiagLog(L"ShellCtrl", L"Wake verify #%u: taskbarDrift=%d workAreaDrift=%d",
+                                static_cast<unsigned>(m_wakeFollowUpStep + 1),
+                                taskbarDrift ? 1 : 0, workAreaDrift ? 1 : 0);
+                            m_wakeTaskbarSnapshot = CaptureTaskbarState();
                         }
                         ++m_wakeFollowUpStep;
-                        if (m_wakeFollowUpStep >= _countof(kWakeFollowUpDelaysMs))
-                            KillTimer(hwnd, kWakeFollowUpTimerId);
-                        else
-                            SetTimer(hwnd, kWakeFollowUpTimerId, kWakeFollowUpDelaysMs[m_wakeFollowUpStep], nullptr);
+                        if (m_armed && m_wakeFollowUpStep < _countof(kWakeVerifyDelaysMs))
+                        {
+                            const UINT delta = kWakeVerifyDelaysMs[m_wakeFollowUpStep] -
+                                kWakeVerifyDelaysMs[m_wakeFollowUpStep - 1];
+                            SetTimer(hwnd, kWakeFollowUpTimerId, delta, nullptr);
+                        }
                         return 0;
                     }
                     break;
@@ -502,18 +649,12 @@ namespace winrings
                     return 0;
 
                 case kMsgShakeTriggered:
-                    if (m_armed && !m_previewMode && !m_overlay.IsOpen())
+                    if (m_armed && !m_previewMode && !m_userPaused && !m_overlay.IsOpen())
                     {
-                        bool suppressed = false;
-                        if (m_config.shakeSuppressFullscreen)
-                        {
-                            QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-                            if (SUCCEEDED(SHQueryUserNotificationState(&quns)) &&
-                                (quns == QUNS_RUNNING_D3D_FULL_SCREEN || quns == QUNS_PRESENTATION_MODE))
-                            {
-                                suppressed = true;
-                            }
-                        }
+                        // Bug #3: reject D3D/presentation, hidden/null cursor, sub-monitor ClipCursor and
+                        // borderless-fullscreen games (Minecraft/LWJGL recentering) before opening the Ring.
+                        const bool suppressed =
+                            GestureEngine::IsGameOrFullscreenCursorCaptured(m_config.shakeSuppressFullscreen);
                         if (!suppressed)
                             OpenRingAt(m_pendingShakePt.x, m_pendingShakePt.y, true);
                     }
@@ -634,8 +775,8 @@ namespace winrings
                 m_tracker.Initialize(m_controlHwnd);
 
                 RingOverlay::Callbacks overlayCb{};
-                overlayCb.launchTools = [this](const std::wstring& args) {
-                    LaunchToolsExecutable(m_shellModule, args);
+                overlayCb.openSettings = [this]() {
+                    RequestHostOpenSettings(m_shellModule, m_hostWindow);
                 };
                 overlayCb.saveAndReloadConfig = [this](const SwitcherConfig& updated) {
                     updated.Save();
@@ -690,15 +831,17 @@ namespace winrings
                 InputEngine::Callbacks inputCb{};
                 inputCb.isRingOpen = [this]() { return m_overlay.IsOpen(); };
                 inputCb.isRingLockedOpen = [this]() { return m_overlay.IsLockedOpen(); };
+                inputCb.isTrayPreviewOpen = [this]() { return m_overlay.IsOpenedForTrayPreview(); };
                 inputCb.isRingDragActive = [this]() { return m_overlay.IsDragOrReorderActive(); };
                 inputCb.isPointInOverlay = [this](POINT pt) { return m_overlay.IsPointInActiveBounds(pt); };
                 inputCb.getOverlayDpiScale = [this]() { return m_overlay.DpiScale(); };
-                inputCb.onTriggerPressed = [this](int x, int y) {
+                inputCb.getActiveProfileId = [this]() { return m_activeProfileId; };
+                inputCb.onTriggerPressed = [this](int x, int y, const std::wstring& profileId) {
                     const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                     POINT openPt{ x, y };
                     if (shiftHeld && m_config.shiftCenterOnActiveMonitor)
                         openPt = GetActiveMonitorCenterPhysical();
-                    OpenRingAt(openPt.x, openPt.y, false);
+                    OpenRingAt(openPt.x, openPt.y, false, profileId);
                 };
                 inputCb.onTriggerReleased = [this](int x, int y, bool isTap) {
                     if (!m_overlay.IsOpen())
@@ -728,8 +871,8 @@ namespace winrings
                     if (m_overlay.IsOpen())
                         m_overlay.HandleEscapeKey();
                 };
-                inputCb.onToggleRequested = [this]() {
-                    ToggleStickyRing();
+                inputCb.onToggleRequested = [this](const std::wstring& profileId) {
+                    ToggleStickyRing(profileId);
                 };
                 inputCb.onCommitRequested = [this]() {
                     if (m_overlay.IsOpen())
@@ -747,7 +890,8 @@ namespace winrings
                     if (m_overlay.IsOpen())
                         m_overlay.BackspaceFilter();
                 };
-                inputCb.onUserPointerDelta = [this]() {
+                inputCb.onUserPointerDelta = [this](POINT pt) {
+                    m_tracker.OnUserMouseMove(pt);
                 };
                 inputCb.onDirectSwitchStep = [this]() {
                     StepDirectSwitch();
@@ -816,7 +960,7 @@ namespace winrings
                         ToggleMediaIsland();
                     };
                     mediaCb.onOpenSettings = [this]() {
-                        LaunchToolsExecutable(m_shellModule, L"--settings");
+                        RequestHostOpenSettings(m_shellModule, m_hostWindow);
                     };
                     m_mediaIsland.Initialize(m_shellModule, m_config, std::move(mediaCb));
                     m_mediaIsland.OnTaskbarVisibilityChanged(m_fullWorkArea.IsTaskbarHidden());
@@ -825,30 +969,33 @@ namespace winrings
                             m_mediaIsland.NotifyLayoutRefresh();
                     });
 
-                    m_gestures.Initialize(m_controlHwnd, m_config, {
-                        [this]() { return m_overlay.IsOpen(); },
-                        [this]() { ToggleStickyRing(); },
-                        [this]() {
-                            if (!m_overlay.IsOpen())
-                            {
-                                POINT pt{};
-                                GetCursorPos(&pt);
-                                OpenRingAt(pt.x, pt.y, true);
-                            }
-                        },
-                        [this](POINT pt) {
-                            return !m_previewMode && m_mediaIsland.HitTestScreenPoint(pt);
-                        },
-                        [this](short delta) {
-                            if (!m_previewMode)
-                                m_mediaIsland.PostTouchpadWheel(delta);
+                    GestureEngine::Callbacks gestureCb{};
+                    gestureCb.isRingOpen = [this]() { return m_overlay.IsOpen(); };
+                    gestureCb.onToggleRing = [this]() {
+                        if (!m_userPaused)
+                            ToggleStickyRing();
+                    };
+                    gestureCb.onOpenRing = [this]() {
+                        if (!m_userPaused && !m_overlay.IsOpen())
+                        {
+                            POINT pt{};
+                            GetCursorPos(&pt);
+                            OpenRingAt(pt.x, pt.y, true);
                         }
-                    });
+                    };
+                    gestureCb.isPointOverMediaIsland = [this](POINT pt) {
+                        return !m_previewMode && m_mediaIsland.HitTestScreenPoint(pt);
+                    };
+                    gestureCb.onMediaIslandTouchpadWheel = [this](short delta) {
+                        if (!m_previewMode)
+                            m_mediaIsland.PostTouchpadWheel(delta);
+                    };
+                    m_gestures.Initialize(m_controlHwnd, m_config, std::move(gestureCb));
 
                     const bool hookOk = m_config.topBarEnabled ? TopBarHook::Install() : false;
                     ShellDiagLog(L"ShellCtrl",
-                        L"Arm: Radial Switcher ready (theme=%s glass=%d tone=%d topBarEnabled=%d dockTop=%d heightDip=%d hideApps=%d hookInstall=%d)",
-                        ToString(m_config.theme), m_config.glassLevel, m_config.lightDarkMode,
+                        L"Arm: Radial Switcher ready (tex=%s theme=%s glass=%d tone=%d topBarEnabled=%d dockTop=%d heightDip=%d hideApps=%d hookInstall=%d)",
+                        ToString(m_config.surfaceTexture), ToString(m_config.theme), m_config.glassLevel, m_config.lightDarkMode,
                         m_config.topBarEnabled ? 1 : 0, m_config.topBarDockTop ? 1 : 0,
                         m_config.topBarHeightDip, m_config.topBarHideAppButtons ? 1 : 0,
                         hookOk ? 1 : 0);
@@ -948,22 +1095,36 @@ namespace winrings
                 Arm(false);
             }
 
-            void OpenRingAt(int x, int y, bool lockOpen)
+            void OpenRingAt(int x, int y, bool lockOpen, const std::wstring& profileId = L"default")
             {
                 m_lastRingToggleTick = GetTickCount64();
-                m_tracker.RecordForegroundBeforeOpen(m_overlay.Hwnd());
+                m_activeProfileId = m_config.ResolveProfile(profileId).id;
+                if (!m_overlay.IsOpen())
+                    m_tracker.RecordForegroundBeforeOpen(m_overlay.Hwnd());
                 m_appIndex.EnsureFreshAsync();
+                m_overlay.SetActiveProfileId(m_activeProfileId);
                 auto slots = SlotModel::BuildRingSlots(
-                    m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex);
-                m_overlay.OpenAt(x, y, std::move(slots), lockOpen);
+                    m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex, m_activeProfileId);
+                m_overlay.OpenAt(x, y, std::move(slots), lockOpen, m_activeProfileId);
             }
 
-            void ToggleStickyRing()
+            void ToggleStickyRing(const std::wstring& profileId = L"default")
             {
                 m_lastRingToggleTick = GetTickCount64();
+                const std::wstring targetProf = m_config.ResolveProfile(profileId).id;
                 if (m_overlay.IsOpen())
                 {
-                    m_overlay.Dismiss();
+                    if (_wcsicmp(m_activeProfileId.c_str(), targetProf.c_str()) == 0)
+                    {
+                        m_overlay.Dismiss();
+                        return;
+                    }
+                    // A different profile's trigger while open switches the Ring in place.
+                    m_activeProfileId = targetProf;
+                    m_overlay.SetActiveProfileId(m_activeProfileId);
+                    auto slots = SlotModel::BuildRingSlots(
+                        m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex, m_activeProfileId);
+                    m_overlay.RefreshSlots(std::move(slots));
                     return;
                 }
                 POINT pt{};
@@ -971,14 +1132,16 @@ namespace winrings
                 const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 if (shiftHeld && m_config.shiftCenterOnActiveMonitor)
                     pt = GetActiveMonitorCenterPhysical();
-                OpenRingAt(pt.x, pt.y, true);
+                OpenRingAt(pt.x, pt.y, true, targetProf);
             }
 
             void SwitchToLastApp()
             {
                 if (m_overlay.IsOpen())
                     m_overlay.Dismiss();
-                HWND prev = m_tracker.PreviousActiveWindow();
+                HWND prev = m_tracker.ResolvePreviousSwitchTarget(m_overlay.Hwnd());
+                if (!prev || !IsWindow(prev))
+                    prev = m_tracker.PreviousActiveWindow();
                 if (!prev || !IsWindow(prev))
                     prev = m_tracker.LastActiveWindow();
                 if (prev && IsWindow(prev))
@@ -1029,8 +1192,8 @@ namespace winrings
                     return;
                 m_config = SwitcherConfig::LoadOrCreate();
                 ShellDiagLog(L"ShellCtrl",
-                    L"ReloadConfiguration: theme=%s glass=%d tone=%d topBarEnabled=%d dockTop=%d heightDip=%d media=%d",
-                    ToString(m_config.theme), m_config.glassLevel, m_config.lightDarkMode,
+                    L"ReloadConfiguration: tex=%s theme=%s glass=%d tone=%d topBarEnabled=%d dockTop=%d heightDip=%d media=%d",
+                    ToString(m_config.surfaceTexture), ToString(m_config.theme), m_config.glassLevel, m_config.lightDarkMode,
                     m_config.topBarEnabled ? 1 : 0, m_config.topBarDockTop ? 1 : 0,
                     m_config.topBarHeightDip, m_config.mediaIslandEnabled ? 1 : 0);
                 ApplyLoadedConfig();
@@ -1063,9 +1226,17 @@ namespace winrings
 
             void ApplyLoadedConfig()
             {
+                m_activeProfileId = m_config.ResolveProfile(m_activeProfileId).id;
+                m_overlay.SetActiveProfileId(m_activeProfileId);
                 m_overlay.SetConfig(m_config);
                 m_input.UpdateConfig(m_config);
                 m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
+                if (m_overlay.IsOpen())
+                {
+                    auto slots = SlotModel::BuildRingSlots(
+                        m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex, m_activeProfileId);
+                    m_overlay.RefreshSlots(std::move(slots));
+                }
                 if (!m_previewMode)
                 {
                     m_windowSnap.UpdateConfig(m_config);
@@ -1076,6 +1247,96 @@ namespace winrings
                     if (m_config.topBarEnabled && !TopBarHook::IsHooked())
                         TopBarHook::Install();
                     ApplyTopBarState(true);
+                }
+            }
+
+            // Live Settings stream from WinRingsHost.exe (WM_COPYDATA / WINRINGS_COPYDATA_DELTA_V1).
+            bool HandleDeltaPacket(const WinRingsDeltaPacket& pkt)
+            {
+                if (!m_armed)
+                    return false;
+
+                switch (pkt.op)
+                {
+                case DeltaOp::SetLook:
+                    if (!ApplyDeltaToConfig(m_config, pkt))
+                        return false;
+                    m_overlay.SetConfig(m_config);
+                    return true;
+
+                case DeltaOp::SetGestures:
+                case DeltaOp::SetTriggers:
+                    if (!ApplyDeltaToConfig(m_config, pkt))
+                        return false;
+                    m_overlay.SetConfig(m_config);
+                    m_input.UpdateConfig(m_config);
+                    return true;
+
+                case DeltaOp::PreviewLiveRing:
+                    if (pkt.intParam != 0)
+                    {
+                        const std::wstring reqProf = (pkt.previewProfileId[0] != L'\0')
+                            ? std::wstring(pkt.previewProfileId)
+                            : m_activeProfileId;
+                        const std::wstring targetProf = m_config.ResolveProfile(reqProf).id;
+                        const bool forTrayPreview = (pkt.intParam == 1);
+                        const bool hasAnchor = (pkt.anchorScreenX != 0 || pkt.anchorScreenY != 0);
+                        m_overlay.SetOpenedForTrayPreview(forTrayPreview);
+                        if (!m_overlay.IsOpen())
+                        {
+                            const POINT pt = hasAnchor
+                                ? POINT{ pkt.anchorScreenX, pkt.anchorScreenY }
+                                : GetActiveMonitorCenterPhysical();
+                            OpenRingAt(pt.x, pt.y, true, targetProf);
+                        }
+                        else
+                        {
+                            if (_wcsicmp(m_activeProfileId.c_str(), targetProf.c_str()) != 0)
+                            {
+                                m_activeProfileId = targetProf;
+                                m_overlay.SetActiveProfileId(m_activeProfileId);
+                                auto slots = SlotModel::BuildRingSlots(
+                                    m_overlay.Hwnd(), m_config, m_tracker, m_tracker.WicFactory(), &m_appIndex, m_activeProfileId);
+                                m_overlay.RefreshSlots(std::move(slots));
+                            }
+                            if (hasAnchor)
+                                m_overlay.RepositionTo(pkt.anchorScreenX, pkt.anchorScreenY);
+                        }
+                        m_overlay.LockOpen();
+                        m_overlay.SetOpenedForTrayPreview(forTrayPreview);
+                    }
+                    else
+                    {
+                        if (m_overlay.IsOpen() && m_overlay.IsOpenedForTrayPreview())
+                            m_overlay.Dismiss();
+                    }
+                    return true;
+
+                case DeltaOp::FlushSaveToDisk:
+                    return m_config.Save();
+
+                case DeltaOp::ReloadFromDisk:
+                    m_config = SwitcherConfig::LoadOrCreate();
+                    if (pkt.previewProfileId[0] != L'\0')
+                        m_activeProfileId = pkt.previewProfileId;
+                    ShellDiagLog(L"ShellCtrl", L"Delta ReloadFromDisk: tex=%s topBar=%d media=%d fullWork=%d",
+                        ToString(m_config.surfaceTexture), m_config.topBarEnabled ? 1 : 0,
+                        m_config.mediaIslandEnabled ? 1 : 0, m_config.fullWorkAreaEnabled ? 1 : 0);
+                    ApplyLoadedConfig();
+                    return true;
+
+                case DeltaOp::SetRingPaused:
+                    m_userPaused = (pkt.intParam != 0);
+                    m_input.SetSuspended(m_userPaused);
+                    if (!m_userPaused)
+                        m_input.ResetTransientState();
+                    if (m_userPaused && m_overlay.IsOpen())
+                        m_overlay.Dismiss();
+                    ShellDiagLog(L"ShellCtrl", L"Delta SetRingPaused=%d", m_userPaused ? 1 : 0);
+                    return true;
+
+                default:
+                    return false;
                 }
             }
 
@@ -1099,6 +1360,16 @@ namespace winrings
             {
                 if (!m_armed || m_previewMode)
                     return;
+                // Coalesce the burst of PBT_APMRESUMEAUTOMATIC / display-on / unlock / RefreshInput /
+                // TaskbarCreated notifications that Windows fires together on wake: one sync per 150 ms.
+                const ULONGLONG now = GetTickCount64();
+                if (m_lastWakeSyncTick != 0 && (now - m_lastWakeSyncTick) < kWakeSyncCoalesceMs)
+                {
+                    ShellDiagLog(L"ShellCtrl", L"Wake/Display sync (%s) coalesced (+%llums)",
+                        reason ? reason : L"Unknown", now - m_lastWakeSyncTick);
+                    return;
+                }
+                m_lastWakeSyncTick = now;
                 ShellDiagLog(L"ShellCtrl", L"Wake/Display sync (%s) topBar=%d dockTop=%d",
                     reason ? reason : L"Unknown",
                     m_config.topBarEnabled ? 1 : 0,
@@ -1107,10 +1378,11 @@ namespace winrings
                 ApplyTopBarState(true);
                 m_fullWorkArea.OnWakeOrUnlockImmediate();
                 m_mediaIsland.RefreshLayoutAndVisibility();
+                m_wakeTaskbarSnapshot = CaptureTaskbarState();
                 if (m_controlHwnd)
                 {
                     m_wakeFollowUpStep = 0;
-                    SetTimer(m_controlHwnd, kWakeFollowUpTimerId, 100, nullptr);
+                    SetTimer(m_controlHwnd, kWakeFollowUpTimerId, kWakeVerifyDelaysMs[0], nullptr);
                 }
             }
 
@@ -1174,6 +1446,10 @@ namespace winrings
                 UINT32 bits = 0;
                 if (m_armed)
                     bits |= WINRINGS_STATE_RING_READY;
+                if (m_userPaused)
+                    bits |= WINRINGS_STATE_RING_PAUSED;
+                if (m_previewMode)
+                    return bits;
                 bits |= XamlTaskbarCtrl::GetStateBits();
                 if (TopBarHook::IsHooked())
                     bits |= WINRINGS_STATE_TOPBAR_HOOKED;
@@ -1185,6 +1461,8 @@ namespace winrings
             HMODULE m_shellModule = nullptr;
             bool m_previewMode = false;
             bool m_armed = false;
+            bool m_userPaused = false;
+            std::wstring m_activeProfileId = L"default";
 
             HWND m_controlHwnd = nullptr;
             HWND m_hostWindow = nullptr;
@@ -1226,6 +1504,8 @@ namespace winrings
             ULONGLONG m_lastRingToggleTick = 0;
             int m_watchdogMouseStallTicks = 0;
             size_t m_wakeFollowUpStep = 0;
+            ULONGLONG m_lastWakeSyncTick = 0;
+            TaskbarStateSnapshot m_wakeTaskbarSnapshot{};
             PendingClosedSnap m_pendingClosedSnap;
             bool m_hasPendingClosedSnap = false;
         };

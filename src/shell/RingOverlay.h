@@ -30,7 +30,7 @@ namespace winrings
     public:
         struct Callbacks
         {
-            std::function<void(const std::wstring& exeArgs)> launchTools;
+            std::function<void()> openSettings;
             std::function<void(const SwitcherConfig& updatedConfig)> saveAndReloadConfig;
             std::function<void()> onToggleTopBarRequested;
             std::function<void()> onToggleMediaIslandRequested;
@@ -52,15 +52,22 @@ namespace winrings
 
         void SetConfig(const SwitcherConfig& config);
         const SwitcherConfig& Config() const noexcept { return m_config; }
+        void SetActiveProfileId(const std::wstring& profileId) { m_activeProfileId = profileId.empty() ? L"default" : profileId; }
+        const std::wstring& ActiveProfileId() const noexcept { return m_activeProfileId; }
 
         HWND Hwnd() const noexcept { return m_hwnd; }
         bool IsOpen() const noexcept { return m_isOpen; }
         bool IsLockedOpen() const noexcept { return m_isLockedOpen; }
-        bool IsDragOrReorderActive() const noexcept { return m_dragActive || m_draggingOutFromRing || m_reorderActive; }
+        bool IsDragOrReorderActive() const noexcept { return m_dragActive || m_draggingOutFromRing || m_reorderActive || m_contextMenuOpen || m_modalDialogOpen; }
+        bool IsOpenedForTrayPreview() const noexcept { return m_openedForTrayPreview; }
+        void SetOpenedForTrayPreview(bool trayPreview) noexcept;
+        void RefreshSlots(std::vector<RingSlot> slots);
         double DpiScale() const noexcept { return m_dpiScale; }
         bool IsPointInActiveBounds(POINT screenPt) const noexcept;
 
-        void OpenAt(int physicalX, int physicalY, std::vector<RingSlot> slots, bool lockOpen);
+        void OpenAt(int physicalX, int physicalY, std::vector<RingSlot> slots, bool lockOpen,
+            const std::wstring& profileId = L"");
+        void RepositionTo(int physicalX, int physicalY);
         void LockOpen() noexcept { m_isLockedOpen = true; }
         void UpdatePointer(int physicalX, int physicalY);
         void HandleScrollWheel(int wheelDelta);
@@ -94,7 +101,16 @@ namespace winrings
             bool isRingSlot = true;
             int index = -1;
             int tier = 99;
+            int sourcePriority = 0; // 0 = visible Ring slot, 1 = custom Search-Only, 2 = system AppIndex
             size_t nameLen = 0;
+        };
+
+        enum class ActiveBackdropBackend
+        {
+            None,
+            WcaDualHwnd,
+            TaskbarComposition,
+            MatteDComp
         };
 
         using ThemeColors = RingMaterialSpec;
@@ -109,6 +125,9 @@ namespace winrings
         void UpdateWcaRegion(float dpiScale, float openScale, float outerR, float holeR,
             bool hasCurvedArc, bool hasQuery, const D2D1_ROUNDED_RECT& searchPill,
             bool hasSummary, const D2D1_ROUNDED_RECT& centerPill);
+        bool EnsureDCompPipeline();
+        void ReleaseDCompPipeline();
+        bool SyncBackdropBackend(SurfaceTexture desired, const SwitcherConfig& effectiveCfg);
 
         bool CreateGraphicsDevices();
         void ReleaseGraphicsDevices();
@@ -118,6 +137,7 @@ namespace winrings
 
         RingGeometry ActiveGeometry() const noexcept;
         void UpdateDpiAndPosition(int physicalX, int physicalY);
+        void UpdateOverlayHitRegion() noexcept;
         AcrylicMaterialParams BuildAcrylicMaterial() const noexcept;
         ThemeColors BuildThemeColors() const noexcept;
         void RebuildLayoutAfterFilter();
@@ -138,6 +158,7 @@ namespace winrings
         std::wstring BuildFilterSummary() const;
 
         int PinnedVisibleSlotCount() const noexcept;
+        std::vector<PinnedSlotConfig>& ActiveProfilePins() noexcept;
         void ResetDragSpringState() noexcept;
         void CancelPendingPressAndReorder(bool revertVisualOrder);
         void EnsureAnimTimerRunning();
@@ -155,6 +176,7 @@ namespace winrings
         AppIndex* m_appIndex = nullptr;
         Callbacks m_callbacks;
         SwitcherConfig m_config;
+        std::wstring m_activeProfileId = L"default";
 
         HWND m_hwnd = nullptr;
         HWND m_wcaBackdropHwnd = nullptr;
@@ -188,6 +210,7 @@ namespace winrings
         Microsoft::WRL::ComPtr<IDXGISwapChain1> m_maskSwapChain;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_maskTargetBitmap;
         AcrylicBackdrop m_acrylicBackdrop;
+        ActiveBackdropBackend m_activeBackend = ActiveBackdropBackend::None;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_noiseBitmap;
         Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_noiseBrush;
         int m_swapWidthPx = 0;
@@ -226,7 +249,13 @@ namespace winrings
 
         bool m_isOpen = false;
         bool m_isLockedOpen = false;
+        bool m_openedForTrayPreview = false;
+        bool m_overlayRegionClipped = false;
+        uint64_t m_lastOverlayRegionHash = 0;
         bool m_contextMenuOpen = false;
+        bool m_pendingContextMenu = false;
+        POINT m_pendingContextMenuPt{};
+        bool m_modalDialogOpen = false;
         bool m_dragActive = false;
         bool m_dragOverCenter = false;
         bool m_draggingOutFromRing = false;
@@ -236,6 +265,7 @@ namespace winrings
         POINT m_pressScreenPt{};
         ULONGLONG m_pressStartTick = 0;
         bool m_reorderActive = false;
+        bool m_reorderWasUnpinned = false;
         int m_reorderFromIndex = -1;
         int m_reorderCurrentIndex = -1;
         PointD m_reorderCursorDip{};

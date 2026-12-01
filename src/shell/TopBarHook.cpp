@@ -230,7 +230,7 @@ namespace winrings
 
             if (outSize && g_hook.active.load(std::memory_order_acquire))
             {
-                const int targetDip = (std::clamp)(g_hook.heightDip.load(std::memory_order_acquire), 28, 48);
+                const int targetDip = (std::clamp)(g_hook.heightDip.load(std::memory_order_acquire), 24, 48);
                 const UINT effectiveDpi = dpi >= 72 ? dpi : 96;
                 const int px = MulDiv(targetDip, static_cast<int>(effectiveDpi), 96);
                 outSize->cx = px;
@@ -246,7 +246,7 @@ namespace winrings
 
             if (outSize && g_hook.active.load(std::memory_order_acquire))
             {
-                const int targetDip = (std::clamp)(g_hook.heightDip.load(std::memory_order_acquire), 28, 48);
+                const int targetDip = (std::clamp)(g_hook.heightDip.load(std::memory_order_acquire), 24, 48);
                 const UINT dpi = QueryMonitorDpi(hMon);
                 const int px = MulDiv(targetDip, static_cast<int>(dpi), 96);
                 outSize->cx = px;
@@ -787,7 +787,7 @@ namespace winrings
             return false;
 
         const UINT dpi = QueryMonitorDpi(mon);
-        const int heightDip = (std::clamp)(g_hook.heightDip.load(std::memory_order_acquire), 28, 48);
+        const int heightDip = (std::clamp)(g_hook.heightDip.load(std::memory_order_acquire), 24, 48);
         int barBottomY = mi.rcMonitor.top + MulDiv(heightDip, static_cast<int>(dpi), 96);
 
         HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
@@ -916,7 +916,7 @@ namespace winrings
         if (!g_hook.pITrayUI.load(std::memory_order_acquire))
             TriggerTrayUiCaptureOnCurrentThread();
 
-        const int clampedDip = enabled ? (std::clamp)(heightDip, 28, 48)
+        const int clampedDip = enabled ? (std::clamp)(heightDip, 24, 48)
                                        : g_hook.origSizeDip.load(std::memory_order_acquire);
         g_hook.active.store(enabled, std::memory_order_release);
         g_hook.topDockActive.store(enabled && dockTop, std::memory_order_release);
@@ -948,6 +948,22 @@ namespace winrings
         MONITORINFO miBefore{ sizeof(miBefore) };
         GetMonitorInfoW(primaryMon, &miBefore);
 
+        const UINT targetEdge = (enabled && dockTop) ? 1u : g_hook.origStuckPlace.load(std::memory_order_acquire);
+        RECT expectedTargetRect{};
+        const bool haveExpectedRect = ComputeExpectedEdgeRect(primaryMon, targetEdge, clampedDip, expectedTargetRect);
+        bool alreadyConverged = false;
+        if (enabled && tray && haveExpectedRect &&
+            edgeBefore == targetEdge && dipBefore == clampedDip)
+        {
+            const bool visibleBefore = IsWindowVisible(tray) != FALSE;
+            const bool rectMatchesBefore =
+                std::abs(rcBefore.left - expectedTargetRect.left) <= 2 &&
+                std::abs(rcBefore.top - expectedTargetRect.top) <= 2 &&
+                std::abs(rcBefore.right - expectedTargetRect.right) <= 2 &&
+                std::abs(rcBefore.bottom - expectedTargetRect.bottom) <= 2;
+            alreadyConverged = visibleBefore && rectMatchesBefore;
+        }
+
         bool appliedOk = false;
         try
         {
@@ -961,7 +977,8 @@ namespace winrings
             if (*reinterpret_cast<const int*>(baseObj + kOffPrimaryDip) != clampedDip)
                 *reinterpret_cast<int*>(baseObj + kOffPrimaryDip) = clampedDip;
 
-            if (allMonitors && g_hook.fnUpdateSecondSize)
+            if (allMonitors && g_hook.fnUpdateSecondSize &&
+                (!alreadyConverged || *reinterpret_cast<const int*>(baseObj + kOffSecondaryDip) != clampedDip))
             {
                 SecondaryApplyCtx ctx{};
                 ctx.pITrayUI = pITrayUI;
@@ -972,23 +989,23 @@ namespace winrings
                     *reinterpret_cast<int*>(baseObj + kOffSecondaryDip) = clampedDip;
             }
 
-            // 2. Set target edge cleanly on TrayUI's non-WinRT classic member [pITrayUI + 0x110],
-            //    zero stuckRects[targetEdge] so VerifySize's EqualRect check cannot short-circuit,
-            //    and invoke VerifySize (GFIDS-valid) to recompute stuckRects, SetWindowPos, and rcWork!
-            const UINT targetEdge = (enabled && dockTop) ? 1u : g_hook.origStuckPlace.load(std::memory_order_acquire);
-            if (targetEdge <= 3u)
+            // 2. Set target edge cleanly on TrayUI's non-WinRT classic member [pITrayUI + 0x110].
+            //    When already converged on the target edge, height, and rect (+/-2px), skip forced
+            //    SetRectEmpty + fnVerifySize so wake/display bursts don't re-trigger SPI_SETWORKAREA.
+            if (!alreadyConverged)
             {
-                *reinterpret_cast<UINT*>(baseObj + kOffStuckPlace) = targetEdge;
-                auto* stuckRects = reinterpret_cast<RECT*>(baseObj + kOffStuckRects);
-                SetRectEmpty(&stuckRects[targetEdge]);
+                if (targetEdge <= 3u)
+                {
+                    *reinterpret_cast<UINT*>(baseObj + kOffStuckPlace) = targetEdge;
+                    auto* stuckRects = reinterpret_cast<RECT*>(baseObj + kOffStuckRects);
+                    SetRectEmpty(&stuckRects[targetEdge]);
+                }
+
+                if (fnVerifySize)
+                    fnVerifySize(pITrayUI, true, true, nullptr);
             }
 
-            if (fnVerifySize)
-                fnVerifySize(pITrayUI, true, true, nullptr);
-
             // 3. Notify internal edge listeners safely on primary monitor & verify final rect.
-            RECT expectedTargetRect{};
-            const bool haveExpectedRect = ComputeExpectedEdgeRect(primaryMon, targetEdge, clampedDip, expectedTargetRect);
             if (tray && haveExpectedRect)
             {
                 RECT rcNow{};

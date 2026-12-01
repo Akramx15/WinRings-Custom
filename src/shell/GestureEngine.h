@@ -28,6 +28,8 @@ namespace winrings
         GestureEngine(const GestureEngine&) = delete;
         GestureEngine& operator=(const GestureEngine&) = delete;
 
+        static bool IsGameOrFullscreenCursorCaptured(bool suppressEnabled) noexcept;
+
         bool Initialize(HWND hwnd, const SwitcherConfig& cfg, Callbacks callbacks);
         void UpdateConfig(const SwitcherConfig& cfg);
         void Shutdown();

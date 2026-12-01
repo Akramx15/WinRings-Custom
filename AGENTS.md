@@ -6,11 +6,13 @@ This file is the **single source of truth** for any AI coding assistant (Codex, 
 
 ## 1. Repository Identity & Upstream Lineage
 
-- **Fork (`origin`):** `https://github.com/Akramx15/WinRings-Custom` (`main` branch, currently **`v3.0.7.0`**)
-- **Upstream (`upstream`):** `https://github.com/AhmadotEng/WinRings` (synced from release tag **`v3.0.0`**, commit `df4012a`)
-- **Pre-Upgrade Backup Branch:** `v2.0.1-custom-backup` (`8cf2b11`) — historical reference for the v2 custom fork before the v3 upgrade.
+- **Fork (`origin`):** `https://github.com/Akramx15/WinRings-Custom` (`main` branch, currently **`v4.0.0.0`**)
+- **Upstream (`upstream`):** `https://github.com/AhmadotEng/WinRings` (synced from **`v4.0.0`**, commit `9282f03`)
+- **Backup Branches:**
+  - `backup/v3.0.7.0` (`b127ac6`) — pre-v4 custom fork baseline.
+  - `v2.0.1-custom-backup` (`8cf2b11`) — historical v2 custom fork baseline.
 
-`WinRings-Custom` takes the ultra-lightweight pure native **C++17** (`x64`, `/MT`, zero `.NET`) core of **WinRings v3.0.0** (improved `WCA` Acrylic + 3D beveled glass edges, `m_outsideClickPending` click-vs-drag guard, `isRingDragActive` reorder protection, fixed `explorer.exe` folder icons, trimmed drop bloat) and integrates Akram's unified top-bar & gesture customizations into a single low-overhead shell extension.
+`WinRings-Custom` builds on the pure native **C++17** (`x64`, `/MT`, zero `.NET`) **WinRings v4.0.0** core (single combined `WinRingsHost.exe` tray + Handy-style Direct2D Settings UI, multi-profile `profiles/<id>.json` with built-in `SMenu`, `hiddenFromRing` search-only pins, up to 8 unified `TriggerBinding` slots with `Win`-chord recovery, `SurfaceTexture` runtime switcher, `ContextFlyout`, `SetWindowRgn` cross-process hit clipping, and `WinRingsDeltaIpc`) while preserving 100% of Akram's unified top-bar, `FullWorkArea`, `MediaIsland`, gesture, Drag-to-Snap, and Admin Bridge features.
 
 ---
 
@@ -20,64 +22,66 @@ This file is the **single source of truth** for any AI coding assistant (Codex, 
 - **Primary Display:** `1280x800`
 - **Touchpad Hardware:** Precision Touchpad (`ELAN06FA` HID collection)
 - **Toolchain:** Visual Studio / Build Tools 2022 (`MSVC v143` x64 + Windows 11 SDK), auto-discovered by [`tools/Build-WinRings.ps1`](tools/Build-WinRings.ps1) via `vswhere` and standard `C:\BuildTools` paths.
-- **Compiler Flags:** `/std:c++17 /MT /O2 /EHsc /W4 /WX` (warnings are build-breaking errors; zero CLR/managed code).
-- **Live User Config:** `%APPDATA%\WinRings\config.json`
-- **Live Diagnostic Log:** `%APPDATA%\WinRings\shell_diag.log`
+- **Compiler Flags:** `/std:c++17 /O2 /MT /EHsc /W4 /WX /guard:cf /Brepro /utf-8` (warnings are build-breaking errors; zero `.NET`/CLR).
+- **Live User Config:** `%APPDATA%\WinRings\config.json` + `%APPDATA%\WinRings\profiles\*.json`
+- **Live Diagnostic Logs:** `%APPDATA%\WinRings\shell_diag.log`, `%APPDATA%\WinRings\host_diag.log`
 
 ---
 
 ## 3. Architecture & Custom Module Map
 
+`WinRings-Custom` v4.0.0.0 uses a **2-binary runtime architecture** (`WinRingsTools.exe` / `src/tools/` was retired and merged into `WinRingsHost.exe`):
+
 | Binary | Role |
 | :--- | :--- |
-| **`WinRingsHost.exe`** | Resident elevated Admin Input & Window Action Bridge (`WinRings_Host_Elevated` zero-UAC task, hosts `InputEngine` + `GestureEngine` when elevated windows block Medium-IL `explorer.exe` hooks and executes cross-IL `WM_COPYDATA` window actions), crash-loop circuit breaker, Explorer injector, CLI (`--status`, `--toggle`, `--toggle-topbar`, `--toggle-media-island`, `--settings`, `--reload`, `--preview`, `--reset-safety`, `--exit`). |
-| **`WinRingsShell.dll`** | In-process `explorer.exe` DLL hosting the radial switcher and all unified shell features (`ShellController.cpp`). Exported entry points: `WinRings_GetApi`, `WinRings_RunPreview`, `DllGetClassObject`, `DllCanUnloadNow`. |
-| **`WinRingsTools.exe`** | Dark-mode Win32 + Direct2D 1.1 5-page Settings GUI (`1040x760`) with live 1:1 GPU preview. |
+| **`WinRingsHost.exe`** | Unified resident supervisor, blue twin-ring Tray icon, elevated **Admin Input & Window Action Bridge** (`WinRings_Host_Elevated` zero-UAC task hosting `InputEngine` + `GestureEngine` for High-IL windows and handling authenticated `WINRINGS_COPYDATA_WINDOW_ACTION` relays), on-demand Handy-style Direct2D 1.1 **Settings UI** ([`SettingsWindow.cpp`](src/host/SettingsWindow.cpp) — 5 tabs: `General`, `Appearance`, `Profiles`, `Top Bar & Island`, `Gestures & Snap`, `winrings_logo.png` sticker wordmark, live `RingOverlay` stage on `Appearance` & `Profiles`, `0%` GPU idle + working-set trim on close, `WINRINGS_COPYDATA_DELTA_V1` live IPC), crash-loop circuit breaker, Explorer injector, CLI (`--status`, `--toggle`, `--toggle-topbar`, `--toggle-media-island`, `--settings`/`--open`, `--reload`, `--preview`, `--reset-safety`, `--exit`, `--version`). |
+| **`WinRingsShell.dll`** | In-process `explorer.exe` DLL hosting the radial switcher and all unified shell features ([`ShellController.cpp`](src/shell/ShellController.cpp)). Exported entry points: `WinRings_GetApi`, `WinRings_RunPreview`, `DllGetClassObject`, `DllCanUnloadNow`. |
+| **`WinRingsSetup.exe`** | Per-user installer embedding 2 SHA-256-verified payloads (`WinRingsHost.exe`, `WinRingsShell.dll`), supporting hot `.old.<tick>` locked-DLL upgrade and cleaning up legacy `WinRingsTools.exe` / `WinRingsTray` entries. |
 
-### Custom Fork Modules (on top of Upstream `v3.0.0`)
+### Key Shared & Custom Modules
 
-1. **Unified Minimal Top Bar** (`src/shell/TopBarHook.*`, `src/shell/XamlTaskbarCtrl.*`, `src/shared/ClockFormat.h`):
-   - Docks Windows 11 taskbar cleanly to the top edge (`28–40 DIP`), supports single-line compact clock formatting/casing, selective hiding of app buttons / Start / Search / Task View / Widgets, backdrop styles, live XAML `SystemTrayFrame.ActualWidth()` reporting, and synchronous `Shell_TrayWnd` `WM_WINDOWPOSCHANGING` top-lock + immediate wake/display/unlock sync so Sleep/Wake never flashes the bar to the bottom.
-2. **FullWorkArea Integration** (`src/shell/FullWorkAreaCtrl.*`):
-   - Extends maximized windows behind the minimal top bar without corrupting work area or Z-order, with pill click-through, Modern Standby display-on (`GUID_CONSOLE_DISPLAY_STATE`) & `0 ms` wake recovery, zero-flicker refit of pushed-down maximized windows (both Medium-IL and elevated High-IL via `WINRINGS_ADMIN_ACT_REFIT_MAXIMIZED` -> `WinRingsHost.exe`), and `Win+\`` hotkey support.
-3. **Media Island** (`src/shell/MediaIsland.*`):
-   - Compact Dynamic Island media pill in the top bar powered by WinRT GSMTC (`GlobalSystemMediaTransportControlsSessionManager`).
-   - Features hover expansion card, dynamic tray-width avoidance + progressive shrink (`XamlTaskbarCtrl::GetSystemTrayWidthDip()`), `Alt+Drag` horizontal repositioning (`mediaIslandOffsetXPct`), right-click context menu, scroll-wheel master volume (`IAudioEndpointVolume` via `WM_MOUSEWHEEL`, `WM_POINTERWHEEL`, `WH_MOUSE_LL`, and `ELAN06FA` 2-finger HID reports), full top-bar-height hit-testing (`y=0..barPx`), and Z-order fullscreen detection (`SyncWithTaskbar`, `GamesOnly`, `NeverHide`).
-4. **Gesture, Switcher & Drag-to-Snap Enhancements** (`src/shell/GestureEngine.*`, `src/shell/InputEngine.*`, `src/shell/WindowTracker.*`, `src/shell/WindowSnapCtrl.*`, `src/shell/RingOverlay.*`):
-   - `winKeyTrigger` (Start Menu replacement via Win key, paired with Open-Shell neutralization)
-   - `directSwitch` (`Alt+F` / `Win+F` / `Alt+Q` instant cycling with MRU freeze)
-   - Raw Input touchpad physical left-click, corner-tap, and 2-finger Media Island volume scroll (`ELAN06FA` HID parsing with serial multi-contact continuation tracking, `350 ms` idle state reset, and periodic + resume-triggered `EnsureDeviceRegistration` auto-recovery)
-   - Ultra-lightweight 2D vector mouse shake trigger in `InputEngine` (`WH_MOUSE_LL`, only filtering `selfInjected` `kWinRingsInjectedTag` events so PTP `LLMHF_INJECTED` moves are preserved, live `GetAsyncKeyState` button check, and UIPI-aware cursor-heartbeat silent hook eviction recovery in `ShellController` that ignores elevated/admin windows and secure desktops)
-   - GNOME-style hot-corner velocity/pressure flick
-   - Drag-to-Snap / Split-Screen (`WindowSnapCtrl`) from Ring icons (`Tear-off` for pinned, immediate drag for unpinned) and Window Cards: lightweight decoupled ~60Hz `SWP_ASYNCWINDOWPOS` live window tracking + Fluent edge ghost preview, deferred zero-swallowed `WM_LBUTTONUP` release, DWM border-compensated **Direct Snap** (`ApplyDirectSnap`, default `dragToSnapUseSnapAssist = false` for immediate foreground focus without Snap Assist click theft) or optional `Win+Arrow` Snap Assist (`dragToSnapUseSnapAssist = true`), plus optional closed pinned app launch & event-driven snap.
-   - Ring window card `X` close button, right-click `Run as Administrator` & `End Task`, **Search Arc (`m_searchArcActive`) right-click menu** (`Open`, `Run as Administrator`, `Open File Location` with `.lnk` target / UWP package resolution, and `Pin to Ring` / `Unpin from Ring`), `Toggle Top Minimal Bar` & `Show Media Island` toggles, `SelectionIndicatorStyle` (`GlowOnly`, `SectorWedge`, `PointerLine`), and `disableRingBlur` performance mode.
-   - **Elevated / Admin Window Support (`src/shared/ElevationUtil.h` + `WinRingsHost.cpp`):** Keeps `explorer.exe` Medium-IL while registering `WinRings_Host_Elevated` (`RunLevel = Highest`) at logon with zero UAC prompts (`WinRingsHost.manifest` remains `asInvoker` for CLI calls). When an elevated window holds focus or lies under the cursor while the Ring is closed, elevated `WinRingsHost.exe` captures `WH_MOUSE_LL`/`WH_KEYBOARD_LL`/`WM_INPUT` via `ShouldAdminBridgeInterceptInput` and commands `ShellController` via `AllowSetForegroundWindow`; `RingOverlay::OpenAt` claims foreground focus when opened over an elevated window so typing/clicking inside the Ring works natively; `WindowTracker` & `WindowSnapCtrl` relay Activate/Minimize/Close/End Task/Drag-to-Snap operations on elevated windows via authenticated `WM_COPYDATA` (`WINRINGS_COPYDATA_WINDOW_ACTION`).
+1. **Shared Contracts & Pure Math (`src/shared/`):**
+   - [`WinRingsConfig.h`](src/shared/WinRingsConfig.h) / [`WinRingsConfig.cpp`](src/shared/WinRingsConfig.cpp): Config v6 (`RingProfileConfig`, `profiles/<id>.json`, `SMenu`, `SurfaceTexture`, `triggers`, `hiddenFromRing`) + all custom `topBar*`, `fullWorkArea*`, `mediaIsland*`, `shake*`, `hotCorner*`, `touchpad*`, `dragToSnap*`, `directSwitch*`, `disableRingBlur`, `selectionIndicator`, `winKeyTrigger` fields, with lossless v3 -> v6 migration.
+   - [`WinRingsDeltaIpc.h`](src/shared/WinRingsDeltaIpc.h): POD `WinRingsDeltaPacket` (`WINRINGS_COPYDATA_DELTA_V1`) carrying live look (`disableRingBlur`, `selectionIndicator`, `SurfaceTexture`, colors, radii), gestures, triggers, preview stage repositioning (`RepositionTo` / `SetOpenedForTrayPreview`), pause state, and disk reload.
+   - [`SettingsLayoutMath.h`](src/shared/SettingsLayoutMath.h): `SettingsTab` (`General`, `Appearance`, `Profiles`, `TopBarIsland`, `GesturesSnap`), live Ring stage gating (`Appearance` & `Profiles` only), `SetWindowRgn` hit-region math, and sidebar card geometry.
+   - [`SlotMatching.h`](src/shared/SlotMatching.h): Pure matching, reorder, search-pin, top-bar clamp, maximized-refit, IAT work-area override (`ShouldOverrideWorkAreaToFullMonitor`, `ShouldSkipRefitForFullscreenWindow`), and game mouse-warp/fullscreen suppression (`ShouldSuppressGameMouseGesture`, `IsLikelyCursorWarpOscillation`) helpers.
+2. **Unified Minimal Top Bar** (`src/shell/TopBarHook.*`, `src/shell/XamlTaskbarCtrl.*`, `src/shared/ClockFormat.h`):
+   - Docks Windows 11 taskbar cleanly to the top edge (`24–48 DIP` clamped), supports single-line compact clock formatting/casing, selective chrome hiding, live XAML `SystemTrayFrame.ActualWidth()` reporting, synchronous `Shell_TrayWnd` `WM_WINDOWPOSCHANGING` top-lock, and coalesced (`150 ms`) + drift-gated calm wake verification (`+180 ms`, `+600 ms`).
+3. **FullWorkArea Integration** (`src/shell/FullWorkAreaCtrl.*`):
+   - CFG-safe PE `IMAGE_DIRECTORY_ENTRY_IMPORT` IAT hook on `SystemParametersInfoW` in `explorer.exe` and `Taskbar.dll` intercepting `SPI_SETWORKAREA` (`ShouldOverrideWorkAreaToFullMonitor`) so Explorer never pushes `rcWork` down or bounces maximized windows on Sleep/Wake, plus `DWMWA_EXTENDED_FRAME_BOUNDS`-compensated refit (`ShouldSkipRefitForFullscreenWindow`, Medium-IL + High-IL relay), fullscreen pill guard, and `Win+\`` hotkeys.
+4. **Media Island** (`src/shell/MediaIsland.*`):
+   - Compact Dynamic Island GSMTC pill with hover expansion, dynamic tray-width avoidance, `Alt+Drag` repositioning, right-click context menu (`Hide`, `Reset Position`, `Settings` posting `WINRINGS_HOST_CTRL_OPEN_UI`), scroll-wheel + `ELAN06FA` 2-finger HID volume control, event-driven `SetWinEventHook` (`0 ms` fullscreen hide/restore + `1000 ms` fallback poll killed when hidden), `m_isShown`/`m_needTopmostAssert` Z-order gating, cached `shcore.dll` DPI lookup, and cached DIB backbuffer.
+5. **Ring, Search, Gestures, Snap & Admin Bridge** (`src/shell/RingOverlay.*`, `src/shell/ContextFlyout.*`, `src/shell/SlotModel.*`, `src/shell/WindowTracker.*`, `src/shell/InputEngine.*`, `src/shell/GestureEngine.*`, `src/shell/WindowSnapCtrl.*`, `src/shared/ElevationUtil.h`):
+   - `RingOverlay` (`SurfaceTexture` runtime switcher, `disableRingBlur` fast mode, `SelectionIndicatorStyle`, `SetWindowRgn` active clipping, Window Card `X` close, Drag-to-Snap tear-off + `OLE Drag-Out`, Search Arc right-click menu, High-IL foreground claim).
+   - `InputEngine` + `GestureEngine` (up to 8 triggers with `profileId`, `Win`-chord recovery, `isTrayPreviewOpen` gating, `WH_MOUSE_LL` 2D shake with `IsLikelyCursorWarpOscillation` warp rejection, `IsGameOrFullscreenCursorCaptured` game/fullscreen suppression for shake & hot corner while keeping keyboard/mouse-button triggers active, and `ELAN06FA` touchpad HID).
 
 ---
 
 ## 4. Non-Negotiable Operational Rules & Pitfalls
 
 1. **Sandbox / `exebox` Isolation Rule (CRITICAL):**
-   - **NEVER launch `WinRingsHost.exe` from inside an agent sandbox shell (`run_command`)**.
+   - **NEVER launch `WinRingsHost.exe` from inside an agent sandbox shell (`run_command`)** (including `--preview`, `--open`, or `Deploy-WinRings.ps1` without `-NoLaunch`).
    - Inside an isolated/sandboxed desktop session, `Shell_TrayWnd` reports invisible `0,0,0,0`, Explorer injection/UI state does not attach to the user's real interactive desktop, and starting `WinRingsHost.exe` can hold the host single-instance mutex prematurely.
    - Always use `powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Deploy-WinRings.ps1 -NoLaunch` during automated staging, then instruct the user to run `.\tools\Deploy-WinRings.ps1` directly in their interactive desktop terminal.
-2. **Preserve User `pinnedSlots` in `config.json`:**
-   - **NEVER** overwrite `%APPDATA%\WinRings\config.json` with defaults. When adding new config fields on upgrade, read existing JSON first, inject defaults only for missing keys, and keep `pinnedSlots` intact.
+2. **Preserve User `config.json` & Profiles:**
+   - **NEVER** overwrite `%APPDATA%\WinRings\config.json` or `%APPDATA%\WinRings\profiles\*.json` during builds or tests. Unit tests must use only in-memory JSON strings or `%TEMP%`.
 3. **Lightweight Performance Budget:**
    - No `.NET`, no managed runtimes, `/MT` static CRT only.
-   - Avoid background polling timers (`MediaIsland` uses an event-driven GSMTC worker + lightweight `350ms` `GetForegroundWindow` Z-order check only while active).
-   - Respect `disableRingBlur`: when enabled, explicitly hide `m_wcaBackdropHwnd`, skip `m_acrylicBackdrop`, and force `useNoise = false` in both `RingOverlay.cpp` and `SettingsDialog.cpp`.
-4. **Strict `/W4 /WX` Discipline:**
-   - Zero compiler warnings tolerated. Explicitly cast `LONG` / `size_t` operands in `std::clamp` / `std::min` / `std::max` calls and avoid shadowed locals (e.g. `slotCount` in `RingOverlay.cpp`).
-5. **Mouse Wheel, Touchpad HID & Raw Input Reliability (`MediaIsland` + `InputEngine` + `GestureEngine`):**
-   - `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` popups (`MediaIsland`) need both `WM_NCHITTEST -> HTCLIENT`, `WM_POINTERWHEEL`, top-edge full-bar hit-testing (`monTop..monTop+barPx`), `InputEngine` `onMediaIslandWheel` (`WH_MOUSE_LL`), and `ELAN06FA` 2-finger `RIM_TYPEHID` routing (with 80ms dedupe) so mouse wheels AND Precision Touchpads adjust volume reliably.
-   - `RegisterRawInputDevices` inside `explorer.exe` is per-process and can be stolen by Volume / Quick Settings flyouts or File Explorer. Keep Mouse Shake inside `WH_MOUSE_LL` (`InputEngine`), and keep `GestureEngine::EnsureDeviceRegistration()` wired to the 1s watchdog so `hotCorner` & `touchpad HID` recover automatically.
-6. **`SystemTrayFrame` & Z-Order Fullscreen Nuances:**
-   - Primary taskbar tray icons on `1280x800` can expand past horizontal center; `MediaIsland` MUST query `XamlTaskbarCtrl::GetSystemTrayWidthDip()` dynamically rather than hardcoding static right bounds.
-   - Browser/video fullscreen on Windows 11 leaves `Shell_TrayWnd` visible behind the fullscreen window; fullscreen hiding checks **both** taskbar visibility (`FullWorkAreaCtrl`) and whether an unrelated fullscreen window sits **above** `Shell_TrayWnd` in Z-order.
-   - In `WinRingsHost.cpp`, `TaskbarCreated` MUST reset `g_runtime.retryIndex = 0` so Explorer restarts re-inject cleanly.
-   - In `GestureEngine.cpp`, do **not** suppress shakes simply because `QUNS_BUSY` coincides with temporary cursor hiding (`CURSOR_SHOWING == 0`).
-7. **Open-Shell Safe Stopping:**
+   - `MediaIsland` relies on `SetWinEventHook` (`0 ms`) + a `1000 ms` fallback timer killed when hidden, cached DIB backbuffer, and `UpdateLayeredWindow`-only repaints without 22Hz `HWND_TOPMOST` thrashing.
+   - Respect `disableRingBlur`: when enabled (or `SurfaceTexture::PureMatte`), explicitly hide `m_wcaBackdropHwnd`, shut down `m_acrylicBackdrop`, and force `blurSigma = 0`, `luminosityAlpha = 0`, `noiseOpacity = 0` (`useNoise = false`) in `RingThemeEngine.h` and `RingOverlay.cpp`.
+4. **Strict `/W4 /WX` & Parenthesization Discipline:**
+   - Zero compiler warnings tolerated. Always parenthesize `(std::min)` and `(std::max)` (avoid Windows `min`/`max` macro collisions), explicitly cast `LONG` / `size_t` operands in `std::clamp`, and avoid shadowed locals.
+5. **No Recursive PowerShell Searches:**
+   - Always use `C:\tools\ripgrep\rg.exe` or `fast-indexer` instead of `Get-ChildItem -Recurse`, `Select-String`, `dir /s`, or `findstr`.
+6. **Mouse Wheel, Touchpad HID & Raw Input Reliability (`MediaIsland` + `InputEngine` + `GestureEngine`):**
+   - `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` popups (`MediaIsland`) need both `WM_NCHITTEST -> HTCLIENT`, `WM_POINTERWHEEL`, top-edge full-bar hit-testing (`monTop..monTop+barPx`), `InputEngine` `onMediaIslandWheel` (`WH_MOUSE_LL`), and `ELAN06FA` 2-finger `RIM_TYPEHID` routing (with 80ms dedupe).
+   - Keep `GestureEngine::EnsureDeviceRegistration()` wired to the 1s watchdog so `hotCorner` & `touchpad HID` recover automatically.
+   - Keep `IsGameOrFullscreenCursorCaptured` checking `IsZoomed` vs `WS_CAPTION` / taskbar Z-order so normal maximized apps under `FullWorkArea` are never misclassified as borderless fullscreen games.
+7. **`SystemTrayFrame` & Wake Sync:**
+   - Primary taskbar tray icons on `1280x800` can expand past horizontal center; `MediaIsland` queries `XamlTaskbarCtrl::GetSystemTrayWidthDip()` dynamically.
+   - In `WinRingsHost.cpp`, `TaskbarCreated` resets `g_runtime.retryIndex = 0` so Explorer restarts re-inject cleanly.
+   - Keep `ShellController::TriggerImmediateTopBarWakeSync` coalesced (`150 ms`) and `kWakeFollowUpTimerId` calm (`+180 ms`, `+600 ms` drift-gated) so `FullWorkAreaCtrl` + `TopBarHook` never fight Explorer into a post-wake bounce.
+8. **Open-Shell Safe Stopping:**
    - In scripts, match Open-Shell strictly by `-Name 'StartMenu'` with path `*Open-Shell*`. Never use `StartMenu*` wildcard (it would match Windows `StartMenuExperienceHost`).
 
 ---
@@ -90,7 +94,7 @@ After **any** C++ or build script modification, ALL THREE checks must pass befor
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Build-WinRings.ps1
    ```
-   Expected: `Build-WinRings: SUCCEEDED` (exit code `0`).
+   Expected: `Build-WinRings: SUCCEEDED` (exit code `0`) producing `WinRingsHost.exe`, `WinRingsShell.dll`, `WinRingsSetup.exe`, and `WinRingsTests.exe` (with zero `WinRingsTools.exe`).
 
 2. **Unit & Config Round-Trip Tests:**
    ```powershell
@@ -98,19 +102,22 @@ After **any** C++ or build script modification, ALL THREE checks must pass befor
    ```
    Expected: `WinRingsTests: ALL PASSED` (exit code `0`).
 
-3. **Shell DLL Load & Export Check:**
-   Verify `build\stage\WinRings\WinRingsShell.dll` loads cleanly with `LoadLibraryExW` (`DONT_RESOLVE_DLL_REFERENCES` or standard load) and resolves `WinRings_GetApi` via `GetProcAddress` with `Win32Err=0` and non-zero pointer.
+3. **Non-Injecting Product & Export Gate:**
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Test-WinRingsProduct.ps1
+   ```
+   Expected: `Test-WinRingsProduct: ALL CHECKS PASSED` (verifies x64 PE headers, zero CLR imports, `WinRingsShell.dll` exports `WinRings_GetApi` / `WinRings_RunPreview` / `DllGetClassObject` / `DllCanUnloadNow`, `--version` exit codes, `WinRingsAbiProbe: OK`, and `WinRingsTests: ALL PASSED`).
 
 ---
 
 ## 6. Syncing New Upstream `AhmadotEng/WinRings` Releases
 
-When merging a future upstream tag (e.g., `v3.1.0`):
+When merging a future upstream tag (e.g., `v4.1.0`):
 
 1. `git fetch upstream --tags`
 2. Compare changed upstream files against our fork delta (`git log --oneline upstream/main..main` or diff against custom modules list above).
-3. Keep custom standalone files (`ClockFormat.h`, `TopBarHook.*`, `XamlTaskbarCtrl.*`, `FullWorkAreaCtrl.*`, `GestureEngine.*`, `MediaIsland.*`) and merge upstream improvements into shared/shell/host files (`WinRingsConfig.*`, `WinRingsApi.h`, `WinRingsHost.cpp`, `WindowTracker.*`, `InputEngine.*`, `RingOverlay.*`, `ShellController.cpp`, `SettingsDialog.cpp`, `Build-WinRings.ps1`, `WinRingsTests.cpp`).
-4. Run the **Mandatory Build & Verification Gate** (Section 5), bump `WINRINGS_PRODUCT_VERSION_*` in `src/shared/WinRingsIdentity.h`, update `docs/CUSTOM_FEATURES.md` & `docs/KNOWN_ISSUES.md`, commit cleanly, and push to `origin`.
+3. Keep custom standalone files (`ClockFormat.h`, `TopBarHook.*`, `XamlTaskbarCtrl.*`, `FullWorkAreaCtrl.*`, `GestureEngine.*`, `MediaIsland.*`, `WindowSnapCtrl.*`, `ElevationUtil.h`) and merge upstream improvements into shared/shell/host/setup files (`src/shared/*`, `WinRingsHost.cpp`, `SettingsWindow.*`, `WindowTracker.*`, `InputEngine.*`, `RingOverlay.*`, `ContextFlyout.*`, `SlotModel.*`, `ShellController.cpp`, `WinRingsSetup.*`, `Build-WinRings.ps1`, `Test-WinRingsProduct.ps1`, `WinRingsTests.cpp`).
+4. Run the **Mandatory Build & Verification Gate** (Section 5), bump `WINRINGS_PRODUCT_VERSION_*` in `src/shared/WinRingsIdentity.h`, update `CHANGELOG.md`, `docs/CUSTOM_FEATURES.md`, and `docs/KNOWN_ISSUES.md`, and commit cleanly.
 
 ---
 

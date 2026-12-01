@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cwchar>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "RadialMath.h"
@@ -21,6 +22,15 @@ namespace winrings
         const size_t slash = path.find_last_of(L"\\/");
         const wchar_t* name = (slash != std::wstring::npos) ? (path.c_str() + slash + 1) : path.c_str();
         return _wcsicmp(name, L"explorer.exe") == 0;
+    }
+
+    inline bool IsSystemSettingsExePath(const std::wstring& exePath) noexcept
+    {
+        if (exePath.empty())
+            return false;
+        const size_t slash = exePath.find_last_of(L"\\/");
+        const wchar_t* name = (slash != std::wstring::npos) ? (exePath.c_str() + slash + 1) : exePath.c_str();
+        return _wcsicmp(name, L"SystemSettings.exe") == 0;
     }
 
     inline bool ShouldShowSlotWindowPreview(SlotKind kind, size_t windowCount, bool fanOutSingleWindow) noexcept
@@ -98,6 +108,15 @@ namespace winrings
             _wcsicmp(stripped.c_str(), localizedRecycleBinName.c_str()) == 0;
     }
 
+    inline bool ExplorerWindowMatchesControlPanel(const std::wstring& windowTitle)
+    {
+        const std::wstring stripped = StripExplorerTitleSuffix(windowTitle);
+        if (stripped.empty())
+            return false;
+        return _wcsicmp(stripped.c_str(), L"Control Panel") == 0 ||
+            _wcsicmp(stripped.c_str(), L"All Control Panel Items") == 0;
+    }
+
     struct SpringHoverEval
     {
         double scaleMultiplier = 1.0;
@@ -138,6 +157,19 @@ namespace winrings
         return (std::clamp)(idx, 0, pinnedCount - 1);
     }
 
+    /// Computes insertion/target index when dragging an unpinned open-app slot around the Ring
+    /// so it promotes into the pinned list at the dropped sector (up to the end of pinned slots).
+    inline int ComputeUnpinnedDragTargetIndex(double dx, double dy, int pinnedCount, int totalSlotCount) noexcept
+    {
+        if (totalSlotCount <= 0)
+            return 0;
+        const int idx = CalculateSectorIndex(dx, dy, totalSlotCount, 0.0);
+        if (idx < 0)
+            return 0;
+        const int maxTarget = (std::min)(pinnedCount, totalSlotCount - 1);
+        return (std::clamp)(idx, 0, (std::max)(0, maxTarget));
+    }
+
     template <typename T>
     inline void ReorderVectorElement(std::vector<T>& items, size_t fromIdx, size_t toIdx)
     {
@@ -157,6 +189,66 @@ namespace winrings
                 items.begin() + static_cast<std::ptrdiff_t>(fromIdx),
                 items.begin() + static_cast<std::ptrdiff_t>(fromIdx + 1));
         }
+    }
+
+    inline bool CanSlotToggleRunAsAdmin(SlotKind kind, std::wstring_view pathOrUrl) noexcept
+    {
+        if (kind != SlotKind::App && kind != SlotKind::Script && kind != SlotKind::File)
+            return false;
+        const std::wstring low = ToLowerFold(TrimCopyW(pathOrUrl));
+        if (low.rfind(L"winrings://", 0) == 0 || low.rfind(L"ms-settings:", 0) == 0)
+            return false;
+        return true;
+    }
+
+    inline std::wstring FormatCustomIconDisplayName(std::wstring_view iconCacheFile)
+    {
+        const std::wstring trimmed = TrimCopyW(iconCacheFile);
+        if (trimmed.empty())
+            return L"Default icon";
+        if (ToLowerFold(trimmed).rfind(L"builtin:", 0) == 0)
+            return L"Built-in icon";
+        const size_t slash = trimmed.find_last_of(L"\\/");
+        return (slash != std::wstring::npos && slash + 1 < trimmed.size())
+            ? trimmed.substr(slash + 1)
+            : trimmed;
+    }
+
+    inline size_t MapVisiblePinnedIndexToConfigIndex(
+        const std::vector<bool>& hiddenFlags,
+        size_t visibleIndex) noexcept
+    {
+        size_t vis = 0;
+        for (size_t i = 0; i < hiddenFlags.size(); ++i)
+        {
+            if (hiddenFlags[i])
+                continue;
+            if (vis == visibleIndex)
+                return i;
+            ++vis;
+        }
+        return static_cast<size_t>(-1);
+    }
+
+    inline size_t MapVisiblePinnedInsertPosToConfigIndex(
+        const std::vector<bool>& hiddenFlags,
+        size_t visibleInsertPos) noexcept
+    {
+        size_t vis = 0;
+        for (size_t i = 0; i < hiddenFlags.size(); ++i)
+        {
+            if (hiddenFlags[i])
+                continue;
+            if (vis == visibleInsertPos)
+                return i;
+            ++vis;
+        }
+        return hiddenFlags.size();
+    }
+
+    inline constexpr bool ShouldKeepSearchSelectionOnPointer(int nextRingIdx, int nextSubIdx) noexcept
+    {
+        return nextRingIdx < 0 && nextSubIdx < 0;
     }
 
     inline bool HasSuffixInsensitiveW(const std::wstring& s, const wchar_t* suffix) noexcept
@@ -306,5 +398,145 @@ namespace winrings
             monW + padL + padR,
             monH + padT + padB
         };
+    }
+
+    /// Returns true iff the requested work area rect lies inside the monitor rect,
+    /// spans at least half the monitor width and height, and has at least one edge strictly inset.
+    inline constexpr bool ShouldOverrideWorkAreaToFullMonitor(
+        int monL, int monT, int monR, int monB,
+        int reqL, int reqT, int reqR, int reqB) noexcept
+    {
+        const int monW = monR - monL;
+        const int monH = monB - monT;
+        if (monW <= 0 || monH <= 0)
+            return false;
+
+        const int reqW = reqR - reqL;
+        const int reqH = reqB - reqT;
+        if (reqW <= 0 || reqH <= 0)
+            return false;
+
+        const bool contained = (reqL >= monL) && (reqT >= monT) && (reqR <= monR) && (reqB <= monB);
+        if (!contained)
+            return false;
+
+        if (reqW < monW / 2 || reqH < monH / 2)
+            return false;
+
+        return (reqL > monL) || (reqT > monT) || (reqR < monR) || (reqB < monB);
+    }
+
+    /// Returns true when a fullscreen/borderless/topmost window covers the monitor and must not
+    /// be refitted into a restored/maximized work-area band.
+    inline constexpr bool ShouldSkipRefitForFullscreenWindow(
+        bool hasCaptionStyle,
+        bool coversMonitor,
+        bool isAboveTaskbar) noexcept
+    {
+        return coversMonitor && (!hasCaptionStyle || isAboveTaskbar);
+    }
+
+    /// Returns true when game/fullscreen suppression is enabled and any fullscreen or cursor-capture
+    /// signal indicates an active game or presentation session.
+    inline constexpr bool ShouldSuppressGameMouseGesture(
+        bool suppressEnabled,
+        bool isD3dOrPresentation,
+        bool cursorHiddenOrNull,
+        bool cursorClippedToSubMonitor,
+        bool fgBorderlessFullscreen) noexcept
+    {
+        return suppressEnabled &&
+            (isD3dOrPresentation || cursorHiddenOrNull || cursorClippedToSubMonitor || fgBorderlessFullscreen);
+    }
+
+    namespace detail
+    {
+        template <typename PointAccessor>
+        inline bool CheckCursorWarpOscillation(
+            size_t count,
+            PointAccessor&& getPoint,
+            double totalPathPx,
+            double warpRadiusPx,
+            double minMotionPx) noexcept
+        {
+            if (count < 3 || warpRadiusPx <= 0.0 || totalPathPx < minMotionPx)
+                return false;
+
+            const size_t requiredSnaps = (count <= 3)
+                ? count
+                : (std::max)(static_cast<size_t>(3), (count * 3 + 3) / 4);
+
+            double sumX = 0.0;
+            double sumY = 0.0;
+            for (size_t i = 0; i < count; ++i)
+            {
+                const PointD pt = getPoint(i);
+                sumX += pt.x;
+                sumY += pt.y;
+            }
+            const double invCount = 1.0 / static_cast<double>(count);
+            const PointD centroid{ sumX * invCount, sumY * invCount };
+
+            auto countWithinRadius = [&](PointD anchor) noexcept -> size_t {
+                size_t hits = 0;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    const PointD pt = getPoint(i);
+                    if (std::hypot(pt.x - anchor.x, pt.y - anchor.y) <= warpRadiusPx)
+                        ++hits;
+                }
+                return hits;
+            };
+
+            if (countWithinRadius(centroid) >= requiredSnaps)
+                return true;
+
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (countWithinRadius(getPoint(i)) >= requiredSnaps)
+                    return true;
+            }
+            return false;
+        }
+    } // namespace detail
+
+    /// Detects SetCursorPos-style anchor recentering in 3D games (e.g. Minecraft/LWJGL) where
+    /// continuous mouse motion (totalPathPx >= minMotionPx) produces >= 3 reversal endpoints that
+    /// repeatedly snap back within <= warpRadiusPx of a single anchor/center point.
+    inline bool IsLikelyCursorWarpOscillation(
+        const std::vector<PointD>& reversalEndpoints,
+        double totalPathPx,
+        double warpRadiusPx = 12.0,
+        double minMotionPx = 32.0) noexcept
+    {
+        return detail::CheckCursorWarpOscillation(
+            reversalEndpoints.size(),
+            [&](size_t i) noexcept { return reversalEndpoints[i]; },
+            totalPathPx,
+            warpRadiusPx,
+            minMotionPx);
+    }
+
+    /// Zero-allocation POINT-array overload for WH_MOUSE_LL shake tracking.
+    inline bool IsLikelyCursorWarpOscillation(
+        const POINT* reversalEndpoints,
+        size_t count,
+        double totalPathPx,
+        double warpRadiusPx = 12.0,
+        double minMotionPx = 32.0) noexcept
+    {
+        if (!reversalEndpoints)
+            return false;
+        return detail::CheckCursorWarpOscillation(
+            count,
+            [&](size_t i) noexcept {
+                return PointD{
+                    static_cast<double>(reversalEndpoints[i].x),
+                    static_cast<double>(reversalEndpoints[i].y)
+                };
+            },
+            totalPathPx,
+            warpRadiusPx,
+            minMotionPx);
     }
 } // namespace winrings

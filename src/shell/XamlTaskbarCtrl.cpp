@@ -1179,7 +1179,7 @@ namespace winrings
             void ApplyToElement(TrackedElement& item, const SwitcherConfig& cfg,
                 const std::wstring& formattedClock, UINT32& bits)
             {
-                const double targetH = static_cast<double>((std::clamp)(cfg.topBarHeightDip, 28, 48));
+                const double targetH = static_cast<double>((std::clamp)(cfg.topBarHeightDip, 24, 48));
                 const xaml::VerticalAlignment targetAlign = cfg.topBarDockTop
                     ? xaml::VerticalAlignment::Top
                     : xaml::VerticalAlignment::Bottom;
