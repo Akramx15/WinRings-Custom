@@ -446,6 +446,52 @@ namespace winrings
             (isD3dOrPresentation || cursorHiddenOrNull || cursorClippedToSubMonitor || fgBorderlessFullscreen);
     }
 
+    inline constexpr int kDefaultCenteredPillShiftPct = 12;
+
+    /// Computes the horizontal pixel shift for centering/offsetting the System Tray pill
+    /// inside Shell_TrayWnd cleanly away from the top-right window caption buttons.
+    inline constexpr int ComputeCenteredPillShiftPx(
+        int monW,
+        int shiftPct = kDefaultCenteredPillShiftPct) noexcept
+    {
+        if (monW <= 0)
+            return 0;
+        const int clampedPct = (shiftPct < 0) ? 0 : (shiftPct > 30 ? 30 : shiftPct);
+        return (monW * clampedPct) / 100;
+    }
+
+    /// Computes the rightmost safe pixel X coordinate for Media Island on the primary monitor,
+    /// accounting for both SystemTrayFrame width and the left-shifted tray pill offset.
+    inline constexpr int ComputeMediaIslandSafeRightPx(
+        int monRight,
+        int monW,
+        int trayWPx,
+        int bufPx,
+        int pillShiftPx) noexcept
+    {
+        const int clampedShift = (pillShiftPx > 0) ? pillShiftPx : 0;
+        if (trayWPx > 0)
+            return monRight - clampedShift - trayWPx - bufPx;
+        return monRight - clampedShift - (monW * 44) / 100;
+    }
+
+    /// Returns true iff a window positioned above Shell_TrayWnd covering the monitor
+    /// is a genuine fullscreen window (e.g., borderless/exclusive fullscreen or unmaximized
+    /// foreground fullscreen app), never a normal WS_CAPTION IsZoomed app or tool/noactivate overlay.
+    inline constexpr bool ShouldSuppressCenteredPillForWindowAboveTray(
+        bool isForegroundOrOwnedByForeground,
+        bool isToolOrNoActivate,
+        bool hasCaptionStyle,
+        bool isZoomed,
+        bool coversMonitor) noexcept
+    {
+        if (!coversMonitor || !isForegroundOrOwnedByForeground || isToolOrNoActivate)
+            return false;
+        if (hasCaptionStyle && isZoomed)
+            return false;
+        return true;
+    }
+
     namespace detail
     {
         template <typename PointAccessor>

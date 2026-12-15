@@ -1755,6 +1755,27 @@ static void TestFullWorkAreaAndWakeHelpers()
     CHECK(ShouldSkipRefitForFullscreenWindow(false, true, false));   // borderless fullscreen covering monitor
     CHECK(ShouldSkipRefitForFullscreenWindow(true, true, true));     // fullscreen window above taskbar
     CHECK(ShouldSkipRefitForFullscreenWindow(false, true, true));    // exclusive/borderless fullscreen above taskbar
+
+    // Centered Tray Pill 12% shift + MediaIsland shift-aware safeRightPx
+    CHECK(ComputeCenteredPillShiftPx(1920) == 230);
+    CHECK(ComputeCenteredPillShiftPx(1280) == 153);
+    CHECK(ComputeCenteredPillShiftPx(1920, -5) == 0);
+    CHECK(ComputeCenteredPillShiftPx(1920, 50) == 576);
+    CHECK(ComputeCenteredPillShiftPx(0) == 0);
+
+    CHECK(ComputeMediaIslandSafeRightPx(1920, 1920, 740, 18, 230) == 932);
+    CHECK(ComputeMediaIslandSafeRightPx(1920, 1920, 740, 18, 0) == 1162);
+    CHECK(ComputeMediaIslandSafeRightPx(1920, 1920, 0, 18, 230) == 846);
+    CHECK(ComputeMediaIslandSafeRightPx(1920, 1920, 0, 18, -10) == 1076);
+
+    // Centered pill above-tray fullscreen suppression checks
+    CHECK(!ShouldSuppressCenteredPillForWindowAboveTray(true, false, true, true, true));   // normal WS_CAPTION IsZoomed app
+    CHECK(!ShouldSuppressCenteredPillForWindowAboveTray(false, false, false, false, true)); // non-foreground window
+    CHECK(!ShouldSuppressCenteredPillForWindowAboveTray(true, true, false, false, true));   // tool/noactivate overlay
+    CHECK(!ShouldSuppressCenteredPillForWindowAboveTray(true, false, false, false, false)); // does not cover monitor
+    CHECK(ShouldSuppressCenteredPillForWindowAboveTray(true, false, false, false, true));   // borderless fullscreen foreground
+    CHECK(ShouldSuppressCenteredPillForWindowAboveTray(true, false, false, true, true));    // borderless zoomed fullscreen
+    CHECK(ShouldSuppressCenteredPillForWindowAboveTray(true, false, true, false, true));    // unmaximized caption fullscreen
 }
 
 static void TestGameMouseSuppressionAndWarpOscillation()

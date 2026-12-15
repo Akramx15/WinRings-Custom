@@ -532,6 +532,7 @@ namespace winrings
                         {
                             m_gestures.EnsureDeviceRegistration();
                             m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
+                            m_fullWorkArea.EnsureCenteredPillIfDrifted();
 
                             if (!m_input.AreHooksInstalled())
                             {
@@ -612,6 +613,10 @@ namespace winrings
                                 !now.xamlAttached ||
                                 (now.hooked && m_topBarHookAppliedGen != m_topBarDesiredGen);
                             const bool workAreaDrift = m_config.fullWorkAreaEnabled && AnyMonitorNeedsFullWorkAreaFix();
+                            const bool pillDrift = m_config.fullWorkAreaEnabled &&
+                                m_config.fullWorkAreaPillClip &&
+                                !m_fullWorkArea.IsTaskbarHidden() &&
+                                m_fullWorkArea.DoesCenteredPillNeedUpdate();
                             if (taskbarDrift)
                                 ApplyTopBarState(true);
                             if (taskbarDrift || workAreaDrift)
@@ -619,9 +624,14 @@ namespace winrings
                                 m_fullWorkArea.OnWakeOrUnlockImmediate();
                                 m_mediaIsland.RefreshLayoutAndVisibility();
                             }
-                            ShellDiagLog(L"ShellCtrl", L"Wake verify #%u: taskbarDrift=%d workAreaDrift=%d",
+                            else if (pillDrift)
+                            {
+                                m_fullWorkArea.EnsureCenteredPillIfDrifted();
+                                m_mediaIsland.RefreshLayoutAndVisibility();
+                            }
+                            ShellDiagLog(L"ShellCtrl", L"Wake verify #%u: taskbarDrift=%d workAreaDrift=%d pillDrift=%d",
                                 static_cast<unsigned>(m_wakeFollowUpStep + 1),
-                                taskbarDrift ? 1 : 0, workAreaDrift ? 1 : 0);
+                                taskbarDrift ? 1 : 0, workAreaDrift ? 1 : 0, pillDrift ? 1 : 0);
                             m_wakeTaskbarSnapshot = CaptureTaskbarState();
                         }
                         ++m_wakeFollowUpStep;
@@ -685,13 +695,31 @@ namespace winrings
                     return DefWindowProcW(hwnd, msg, wp, lp);
 
                 case WM_DISPLAYCHANGE:
-                case WM_SETTINGCHANGE:
                     if (m_armed && !m_previewMode)
                     {
                         m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
                         if (m_config.topBarEnabled)
                             ApplyTopBarState(true);
                         m_mediaIsland.RefreshLayoutAndVisibility();
+                    }
+                    return 0;
+
+                case WM_SETTINGCHANGE:
+                    if (m_armed && !m_previewMode)
+                    {
+                        constexpr WPARAM kSpiSetLogicalDpiOverride = 0x009Eu;
+                        const bool relevantSetting =
+                            (wp == 0) ||
+                            (wp == SPI_SETWORKAREA) ||
+                            (wp == SPI_SETNONCLIENTMETRICS) ||
+                            (wp == kSpiSetLogicalDpiOverride);
+                        if (relevantSetting)
+                        {
+                            m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
+                            if (m_config.topBarEnabled)
+                                ApplyTopBarState(wp == 0);
+                            m_mediaIsland.RefreshLayoutAndVisibility();
+                        }
                     }
                     return 0;
 
@@ -1375,6 +1403,8 @@ namespace winrings
                     m_config.topBarEnabled ? 1 : 0,
                     m_config.topBarDockTop ? 1 : 0);
                 m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
+                m_watchdogMouseStallTicks = 0;
+                m_watchdogLastMouseHookTick = m_input.LastMouseHookTick();
                 ApplyTopBarState(true);
                 m_fullWorkArea.OnWakeOrUnlockImmediate();
                 m_mediaIsland.RefreshLayoutAndVisibility();

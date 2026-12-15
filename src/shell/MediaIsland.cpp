@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 
+#include "../shared/SlotMatching.h"
 #include "ShellController.h"
 
 namespace winrings
@@ -1066,10 +1067,14 @@ namespace winrings
         else
         {
             const int trayWDip = m_callbacks.getSystemTrayWidthDip ? m_callbacks.getSystemTrayWidthDip() : 0;
+            const int trayWPx = (trayWDip > 40)
+                ? static_cast<int>(std::ceil(trayWDip * m_dpiScale))
+                : 0;
             const int bufPx = static_cast<int>(std::round(12.0 * m_dpiScale));
-            const int safeRightPx = (trayWDip > 40)
-                ? (monRight - static_cast<int>(std::ceil(trayWDip * m_dpiScale)) - bufPx)
-                : (monRight - (monW * 44) / 100);
+            const int pillShiftPx = (m_config.fullWorkAreaEnabled && m_config.fullWorkAreaPillClip)
+                ? ComputeCenteredPillShiftPx(monW)
+                : 0;
+            const int safeRightPx = ComputeMediaIslandSafeRightPx(monRight, monW, trayWPx, bufPx, pillShiftPx);
 
             if (m_config.mediaIslandPos == MediaIslandPos::Left)
                 dstX = monLeft + (monW * 26) / 100;

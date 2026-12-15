@@ -1124,6 +1124,7 @@ namespace winrings
     namespace
     {
         constexpr UINT_PTR kTrayTopLockSubclassId = 0x5752544Cull; // 'WRTL'
+
         std::atomic<bool> g_trayLockEnabled{ false };
         std::atomic<int> g_trayLockHeightDip{ 28 };
         std::atomic<HWND> g_trayLockedHwnd{ nullptr };
@@ -1287,8 +1288,11 @@ namespace winrings
         int heightDip,
         std::function<void()> onTrayWakeOrDisplay)
     {
-        g_trayLockHeightDip.store((std::clamp)(heightDip, 24, 48), std::memory_order_release);
+        const int clampedDip = (std::clamp)(heightDip, 24, 48);
+        g_trayLockHeightDip.store(clampedDip, std::memory_order_release);
+        g_hook.heightDip.store(clampedDip, std::memory_order_release);
         g_trayLockEnabled.store(lockTop, std::memory_order_release);
+        g_hook.topDockActive.store(lockTop, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(g_trayWakeMutex);
             g_trayWakeCallback = std::move(onTrayWakeOrDisplay);
@@ -1298,6 +1302,27 @@ namespace winrings
         {
             RemoveTrayTopLock(shellModule);
             return true;
+        }
+
+        HWND fastTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (fastTray &&
+            fastTray == g_trayLockedHwnd.load(std::memory_order_acquire) &&
+            IsWindow(fastTray))
+        {
+            MONITORINFO mi{};
+            int targetPx = 0;
+            int maxClampPx = 0;
+            RECT rc{};
+            if (GetWindowRect(fastTray, &rc) &&
+                ComputeTrayTopMetrics(fastTray, clampedDip, mi, targetPx, maxClampPx))
+            {
+                const int curH = rc.bottom - rc.top;
+                const TopBarPosClampResult check = ClampTopDockedTaskbarWindowPos(
+                    true, mi.rcMonitor.top, mi.rcMonitor.bottom, targetPx, maxClampPx,
+                    true, true, rc.top, curH, rc.top, curH);
+                if (!check.modifiedMove && !check.modifiedSize)
+                    return true;
+            }
         }
 
         auto ok = std::make_shared<std::atomic<bool>>(false);
@@ -1338,6 +1363,7 @@ namespace winrings
     void TopBarHook::RemoveTrayTopLock(HMODULE shellModule)
     {
         g_trayLockEnabled.store(false, std::memory_order_release);
+        g_hook.topDockActive.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(g_trayWakeMutex);
             g_trayWakeCallback = nullptr;

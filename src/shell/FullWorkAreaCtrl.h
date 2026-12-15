@@ -26,6 +26,8 @@ namespace winrings
         void OnWakeOrUnlockImmediate();
 
         bool IsTaskbarHidden() const noexcept { return m_hidden; }
+        bool DoesCenteredPillNeedUpdate() const;
+        void EnsureCenteredPillIfDrifted();
         RECT GetPrimaryTaskbarRect() const noexcept;
 
     private:
@@ -43,7 +45,6 @@ namespace winrings
 
         bool AnyMonitorNeedsFix() const;
         bool AnyMaximizedWindowNeedsRefit() const;
-        bool DoesCenteredPillNeedUpdate() const;
         bool RestoreFullWorkAreaOnly();
         void ScheduleRefitMaximized(UINT quietDelayMs = 140u);
         void ApplyFullWorkArea(bool forceRefitMaximized = false);
@@ -89,6 +90,8 @@ namespace winrings
         bool m_applyingTray = false;
         ULONGLONG m_trayBurstStart = 0;
         DWORD m_trayBurstCount = 0;
+        ULONGLONG m_verifyHealWinStart = 0;
+        DWORD m_verifyHealCount = 0;
         int m_lastShift = -1;
         int m_lastIsTop = -1;
         int m_lastMonW = 0;

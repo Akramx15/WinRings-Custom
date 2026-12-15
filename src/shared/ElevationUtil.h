@@ -44,6 +44,46 @@ namespace winrings
         return elevated;
     }
 
+    inline bool IsProcessElevatedOrUiAccess(DWORD pid) noexcept
+    {
+        if (pid == 0)
+            return false;
+
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc)
+            return GetLastError() == ERROR_ACCESS_DENIED;
+
+        bool blocked = false;
+        HANDLE hToken = nullptr;
+        if (OpenProcessToken(hProc, TOKEN_QUERY, &hToken) && hToken)
+        {
+            TOKEN_ELEVATION elev{};
+            DWORD retLen = 0;
+            if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &retLen) &&
+                elev.TokenIsElevated != 0)
+            {
+                blocked = true;
+            }
+            if (!blocked)
+            {
+                DWORD uiAccess = 0;
+                DWORD uiLen = 0;
+                if (GetTokenInformation(hToken, TokenUIAccess, &uiAccess, sizeof(uiAccess), &uiLen) &&
+                    uiAccess != 0)
+                {
+                    blocked = true;
+                }
+            }
+            CloseHandle(hToken);
+        }
+        else if (GetLastError() == ERROR_ACCESS_DENIED)
+        {
+            blocked = true;
+        }
+        CloseHandle(hProc);
+        return blocked;
+    }
+
     inline bool IsWindowElevated(HWND hwnd) noexcept
     {
         if (!hwnd || !IsWindow(hwnd))
@@ -51,6 +91,15 @@ namespace winrings
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
         return IsProcessElevated(pid);
+    }
+
+    inline bool IsWindowElevatedOrUiAccess(HWND hwnd) noexcept
+    {
+        if (!hwnd || !IsWindow(hwnd))
+            return false;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        return IsProcessElevatedOrUiAccess(pid);
     }
 
     inline bool IsInputDesktopAccessible() noexcept
@@ -66,10 +115,17 @@ namespace winrings
     {
         if (!IsInputDesktopAccessible())
             return true;
-        if (IsWindowElevated(GetForegroundWindow()))
+        const HWND fg = GetForegroundWindow();
+        if (!fg || IsWindowElevatedOrUiAccess(fg))
             return true;
-        if (IsWindowElevated(WindowFromPoint(cursorPt)))
-            return true;
+        if (HWND ptWnd = WindowFromPoint(cursorPt))
+        {
+            if (IsWindowElevatedOrUiAccess(ptWnd))
+                return true;
+            const HWND ptRoot = GetAncestor(ptWnd, GA_ROOT);
+            if (ptRoot && ptRoot != ptWnd && IsWindowElevatedOrUiAccess(ptRoot))
+                return true;
+        }
         return false;
     }
 

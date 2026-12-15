@@ -2,6 +2,7 @@
 
 #include <dwmapi.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "../shared/ElevationUtil.h"
@@ -108,6 +109,11 @@ namespace winrings
             if (!hTray || !IsWindow(hTray) || !IsWindowVisible(hTray))
                 return false;
 
+            const HWND fg = GetForegroundWindow();
+            if (!fg || !IsWindow(fg))
+                return false;
+            const HWND fgRoot = GetAncestor(fg, GA_ROOTOWNER);
+
             HMONITOR primMon = MonitorFromWindow(hTray, MONITOR_DEFAULTTOPRIMARY);
             MONITORINFO mi{ sizeof(mi) };
             if (!GetMonitorInfoW(primMon, &mi))
@@ -138,10 +144,27 @@ namespace winrings
                 if (!GetWindowRect(cur, &rc))
                     continue;
 
-                if (rc.left <= mi.rcMonitor.left + 2 &&
+                const bool coversMonitor =
+                    rc.left <= mi.rcMonitor.left + 2 &&
                     rc.top <= mi.rcMonitor.top + 2 &&
                     rc.right >= mi.rcMonitor.right - 2 &&
-                    rc.bottom >= mi.rcMonitor.bottom - 2)
+                    rc.bottom >= mi.rcMonitor.bottom - 2;
+                if (!coversMonitor)
+                    continue;
+
+                const bool isToolOrNoActivate =
+                    (exStyle & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0;
+                const HWND curRoot = GetAncestor(cur, GA_ROOTOWNER);
+                const bool isFgOrOwned =
+                    (cur == fg) ||
+                    (fgRoot != nullptr && cur == fgRoot) ||
+                    (curRoot != nullptr && curRoot == fg) ||
+                    (curRoot != nullptr && fgRoot != nullptr && curRoot == fgRoot);
+                const bool hasCaptionStyle = (GetWindowLongPtrW(cur, GWL_STYLE) & WS_CAPTION) != 0;
+                const bool isZoomed = (IsZoomed(cur) != FALSE);
+
+                if (ShouldSuppressCenteredPillForWindowAboveTray(
+                        isFgOrOwned, isToolOrNoActivate, hasCaptionStyle, isZoomed, true))
                 {
                     return true;
                 }
@@ -597,6 +620,10 @@ namespace winrings
         if (GetWindowRgnBox(m_hTray, &rgnBox) == NULLREGION)
             return true;
 
+        const int shiftPx = ComputeCenteredPillShiftPx(monW);
+        if (monW > 600 && rgnBox.right > (monW - shiftPx + 8))
+            return true;
+
         BridgeCtx ctx{};
         ctx.parent = m_hTray;
         EnumChildWindows(m_hTray, FindBridgeProc, reinterpret_cast<LPARAM>(&ctx));
@@ -605,7 +632,6 @@ namespace winrings
             RECT rcBridge{};
             if (!GetWindowRect(ctx.firstBridge, &rcBridge))
                 return true;
-            const int shiftPx = (monW * 11) / 100;
             if (rcBridge.left != rcTray.left - shiftPx ||
                 rcBridge.top != rcTray.top ||
                 (rcBridge.right - rcBridge.left) != monW ||
@@ -614,7 +640,28 @@ namespace winrings
                 return true;
             }
         }
+        else
+        {
+            return true;
+        }
         return false;
+    }
+
+    void FullWorkAreaCtrl::EnsureCenteredPillIfDrifted()
+    {
+        if (!m_enabled || !m_centerMode || m_hidden)
+            return;
+        if (!m_hTray || !IsWindow(m_hTray))
+            RefreshTrayHandle();
+        if (!m_hTray || !IsWindow(m_hTray))
+            return;
+        if (IsFullscreenWindowCoveringPrimaryAboveTaskbar(m_hTray))
+            return;
+        if (DoesCenteredPillNeedUpdate())
+        {
+            m_trayBurstCount = 0;
+            ApplyCenteredPill();
+        }
     }
 
     bool FullWorkAreaCtrl::RestoreFullWorkAreaOnly()
@@ -735,6 +782,8 @@ namespace winrings
         {
             if (IsFullscreenWindowCoveringPrimaryAboveTaskbar(self->m_hTray))
                 return;
+            if (!self->DoesCenteredPillNeedUpdate())
+                return;
             self->ScheduleTrayApply(16);
         }
     }
@@ -824,7 +873,7 @@ namespace winrings
         ++m_trayBurstCount;
         if (m_trayBurstCount > 6)
         {
-            SetTimer(m_hwnd, kTimerVerify, 200, nullptr);
+            SetTimer(m_hwnd, kTimerTray, 180, nullptr);
             return;
         }
         SetTimer(m_hwnd, kTimerTray, delayMs, nullptr);
@@ -871,7 +920,7 @@ namespace winrings
         if (trayH <= 0)
             trayH = 42;
 
-        const int shiftPx = (monW * 11) / 100;
+        const int shiftPx = ComputeCenteredPillShiftPx(monW);
 
         m_applyingTray = true;
         BridgeCtx ctx{};
@@ -887,6 +936,13 @@ namespace winrings
         const int prevIsTop = m_lastIsTop;
         ApplyRegionForCurrentShift(mi.rcMonitor.left, mi.rcMonitor.top, monW, rcTray.top, trayH, ctx.firstBridge);
         m_applyingTray = false;
+
+        if (ctx.movedAny)
+        {
+            ShellDiagLog(L"FullWorkArea",
+                L"Shifted taskbar bridge to x=%d (monW=%d trayH=%d)",
+                -shiftPx, monW, trayH);
+        }
 
         if (m_hwnd && (ctx.movedAny || m_lastShift != prevShift || m_lastIsTop != prevIsTop))
             SetTimer(m_hwnd, kTimerVerify, 250, nullptr);
@@ -919,6 +975,33 @@ namespace winrings
         ctx.width = monW;
         ctx.height = trayH;
         EnumChildWindows(m_hTray, FindBridgeProc, reinterpret_cast<LPARAM>(&ctx));
+
+        const int expectedShift = ComputeCenteredPillShiftPx(monW);
+        bool bridgeDrifted = (ctx.firstBridge == nullptr);
+        if (ctx.firstBridge)
+        {
+            RECT rcB{};
+            if (!GetWindowRect(ctx.firstBridge, &rcB) ||
+                std::abs(static_cast<int>(rcB.left - (rcTray.left - expectedShift))) > 2)
+            {
+                bridgeDrifted = true;
+            }
+        }
+        if (bridgeDrifted)
+        {
+            const ULONGLONG now = GetTickCount64();
+            if (m_verifyHealWinStart == 0 || (now - m_verifyHealWinStart) > 2000)
+            {
+                m_verifyHealWinStart = now;
+                m_verifyHealCount = 0;
+            }
+            if (m_verifyHealCount < 3)
+            {
+                ++m_verifyHealCount;
+                ApplyCenteredPill();
+            }
+            return;
+        }
 
         ApplyRegionForCurrentShift(mi.rcMonitor.left, mi.rcMonitor.top, monW, rcTray.top, trayH, ctx.firstBridge);
     }
@@ -987,6 +1070,8 @@ namespace winrings
         else
             RestoreTaskbarLayout();
         ApplyFullWorkArea();
+        if (m_onVisibilityChanged)
+            m_onVisibilityChanged();
     }
 
     LRESULT CALLBACK FullWorkAreaCtrl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) noexcept
@@ -1033,6 +1118,8 @@ namespace winrings
                 m_refitPendingSince = 0;
                 RestoreFullWorkAreaOnly();
                 RefitPushedMaximizedWindows();
+                if (m_centerMode && !m_hidden && DoesCenteredPillNeedUpdate())
+                    ScheduleTrayApply(40);
                 return 0;
             }
             if (wp == kTimerTray)
@@ -1065,6 +1152,8 @@ namespace winrings
                 {
                     RestoreFullWorkAreaOnly();
                     ScheduleRefitMaximized(kRefitQuietDelayMs);
+                    if (m_centerMode && !m_hidden && DoesCenteredPillNeedUpdate())
+                        ScheduleTrayApply(40);
                 }
                 else
                 {
