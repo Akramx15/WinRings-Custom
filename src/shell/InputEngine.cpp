@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "../shared/SlotMatching.h"
+#include "../shared/StandaloneCompat.h"
 
 namespace winrings
 {
@@ -393,10 +394,21 @@ namespace winrings
 
         const bool selfInjectedKb =
             (kb->dwExtraInfo == kWinRingsInjectedTag ||
-             kb->dwExtraInfo == kWinRingsInjectedExtra ||
-             kb->vkCode == kMaskVirtualKey);
+             kb->dwExtraInfo == kWinRingsInjectedExtra);
         if (selfInjectedKb)
             return CallNextHookEx(m_keyboardHook, code, wp, lp);
+
+        if (kb->vkCode == kMaskVirtualKey)
+        {
+            const bool maskKeyDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+            if (ShouldExternalMaskKeyChordSoloModifier(
+                kb->vkCode, kb->dwExtraInfo, kWinRingsInjectedTag, kWinRingsInjectedExtra,
+                maskKeyDown, m_soloModCandidate, kMaskVirtualKey))
+            {
+                m_soloModChorded = true;
+            }
+            return CallNextHookEx(m_keyboardHook, code, wp, lp);
+        }
 
         if (m_callbacks.shouldProcessInput &&
             !m_directSwitchActive && !m_winKeyDown && !m_triggerHeld &&

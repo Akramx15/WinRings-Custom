@@ -1881,6 +1881,14 @@ static void TestStandaloneAndWinRustCompat()
     CHECK(!ShouldSwitchShellModeLive(true, true, false, true));
     CHECK(ShouldSwitchShellModeLive(true, false, false, true));
     CHECK(!ShouldSwitchShellModeLive(true, false, false, false));
+
+    // External 0xE8 mask key (e.g. WinRust Win+Space / Win+1..9) must chord solo Win modifier
+    CHECK(ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0u, 0x57524E47ull, 0x5752494Eull, true, true));
+    CHECK(!ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0x57524E47ull, 0x57524E47ull, 0x5752494Eull, true, true));
+    CHECK(!ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0x5752494Eull, 0x57524E47ull, 0x5752494Eull, true, true));
+    CHECK(!ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0u, 0x57524E47ull, 0x5752494Eull, false, true));
+    CHECK(!ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0u, 0x57524E47ull, 0x5752494Eull, true, false));
+    CHECK(!ShouldExternalMaskKeyChordSoloModifier(VK_SPACE, 0u, 0x57524E47ull, 0x5752494Eull, true, true));
 }
 
 int wmain()

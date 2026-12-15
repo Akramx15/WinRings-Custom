@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cwchar>
 #include <cwctype>
 #include <string>
@@ -106,6 +107,22 @@ namespace winrings
         if (currentlyStandalone && !forceStandalone && !externalShellOrCustom && explorerValidated)
             return true;
         return false;
+    }
+
+    inline bool ShouldExternalMaskKeyChordSoloModifier(
+        unsigned long vkCode,
+        std::uintptr_t extraInfo,
+        std::uintptr_t selfTag1,
+        std::uintptr_t selfTag2,
+        bool isKeyDown,
+        bool soloModCandidate,
+        unsigned long maskVk = 0xE8ul) noexcept
+    {
+        if (vkCode != maskVk)
+            return false;
+        if (extraInfo == selfTag1 || extraInfo == selfTag2)
+            return false;
+        return isKeyDown && soloModCandidate;
     }
 
     inline bool ShouldMediaIslandHideForFullscreenHelper(
