@@ -13,6 +13,7 @@
 #include "../src/shared/SearchMatch.h"
 #include "../src/shared/SettingsLayoutMath.h"
 #include "../src/shared/SlotMatching.h"
+#include "../src/shared/StandaloneCompat.h"
 #include "../src/shared/TriggerModel.h"
 #include "../src/shared/WinRingsApi.h"
 #include "../src/shared/WinRingsConfig.h"
@@ -1829,6 +1830,51 @@ static void TestGameMouseSuppressionAndWarpOscillation()
     CHECK(!IsLikelyCursorWarpOscillation(static_cast<const POINT*>(nullptr), 4, 240.0, 12.0, 32.0));
 }
 
+static void TestStandaloneAndWinRustCompat()
+{
+    // Process detection helpers
+    CHECK(IsExternalShellProcessName(L"topbar.exe"));
+    CHECK(IsExternalShellProcessName(L"TOPBAR.EXE"));
+    CHECK(IsExternalShellProcessName(L"rs-shell.exe"));
+    CHECK(!IsExternalShellProcessName(L"explorer.exe"));
+    CHECK(!IsExternalShellProcessName(nullptr));
+
+    CHECK(IsWinRustProtectedProcessName(L"topbar.exe"));
+    CHECK(IsWinRustProtectedProcessName(L"rs-shell.exe"));
+    CHECK(IsWinRustProtectedProcessName(L"reshell.exe"));
+    CHECK(IsWinRustProtectedProcessName(L"rust-explorer.exe"));
+    CHECK(!IsWinRustProtectedProcessName(L"notepad.exe"));
+
+    // Winlogon Shell registry value parsing
+    CHECK(!IsCustomWinlogonShellValue(nullptr));
+    CHECK(!IsCustomWinlogonShellValue(L""));
+    CHECK(!IsCustomWinlogonShellValue(L"   "));
+    CHECK(!IsCustomWinlogonShellValue(L"explorer.exe"));
+    CHECK(!IsCustomWinlogonShellValue(L"\"C:\\Windows\\Explorer.exe\""));
+    CHECK(!IsCustomWinlogonShellValue(L"C:\\Windows\\explorer.exe"));
+    CHECK(IsCustomWinlogonShellValue(L"rs-shell.exe"));
+    CHECK(IsCustomWinlogonShellValue(L"\"C:\\Program Files\\topbar\\rs-shell.exe\""));
+
+    // Runtime mode decision tree
+    CHECK(DecideShellRuntimeMode(true, false, false, true, 0, 3) == ShellRuntimeMode::Standalone);
+    CHECK(DecideShellRuntimeMode(false, true, false, true, 0, 3) == ShellRuntimeMode::Standalone);
+    CHECK(DecideShellRuntimeMode(false, false, true, true, 0, 3) == ShellRuntimeMode::Standalone);
+    CHECK(DecideShellRuntimeMode(false, false, false, true, 0, 3) == ShellRuntimeMode::ExplorerInject);
+    CHECK(DecideShellRuntimeMode(false, false, false, false, 0, 3) == ShellRuntimeMode::ExplorerInject);
+    CHECK(DecideShellRuntimeMode(false, false, false, false, 2, 3) == ShellRuntimeMode::ExplorerInject);
+    CHECK(DecideShellRuntimeMode(false, false, false, false, 3, 3) == ShellRuntimeMode::Standalone);
+
+    // MediaIsland fullscreen detection when Shell_TrayWnd is absent/hidden/offscreen (WinRust topbar)
+    CHECK(!ShouldMediaIslandHideForFullscreenHelper(false, false, false, true, true, false));
+    CHECK(!ShouldMediaIslandHideForFullscreenHelper(false, true, false, true, true, false));
+    CHECK(ShouldMediaIslandHideForFullscreenHelper(false, true, false, false, false, false));
+    CHECK(ShouldMediaIslandHideForFullscreenHelper(false, true, false, true, true, true));
+
+    // MediaIsland fullscreen detection when stock Shell_TrayWnd is visible on screen
+    CHECK(!ShouldMediaIslandHideForFullscreenHelper(true, true, false, false, false, false));
+    CHECK(ShouldMediaIslandHideForFullscreenHelper(true, true, true, true, true, false));
+}
+
 int wmain()
 {
     TestRadialMath();
@@ -1852,6 +1898,7 @@ int wmain()
     TestMaximizedRefitGeometry();
     TestFullWorkAreaAndWakeHelpers();
     TestGameMouseSuppressionAndWarpOscillation();
+    TestStandaloneAndWinRustCompat();
 
     if (g_failures == 0)
     {

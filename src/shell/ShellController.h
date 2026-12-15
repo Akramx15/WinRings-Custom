@@ -13,6 +13,7 @@ namespace winrings
     {
     public:
         static void BootstrapInExplorer(HMODULE shellModule);
+        static HANDLE StartStandalone(HMODULE shellModule, HWND hostWindow, UINT_PTR attemptCookie);
         static int RunStandalonePreview(HMODULE shellModule);
         static bool RequestShutdownFromApi(HWND controlWindow) noexcept;
         static bool RequestHostWindowAction(

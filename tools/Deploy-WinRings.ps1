@@ -106,9 +106,14 @@ if (-not $NoLaunch) {
         Write-Host "==> Reset HostSafety circuit breaker"
     }
 
-    Write-Host "==> Restarting explorer.exe to unload any pinned WinRingsShell.dll..."
-    Stop-Process -Name 'explorer' -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
+    $winRustActive = [bool](Get-Process -Name 'topbar', 'rs-shell' -ErrorAction SilentlyContinue)
+    if (-not $winRustActive -and (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)) {
+        Write-Host "==> Restarting explorer.exe to unload any pinned WinRingsShell.dll..."
+        Stop-Process -Name 'explorer' -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 800
+    } elseif ($winRustActive) {
+        Write-Host "==> WinRust shell detected; skipping explorer.exe restart"
+    }
 
     # Clean up any residual uninstalled Open-Shell autostart entries or leftover locked DLL folder.
     foreach ($runPath in @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run')) {
@@ -152,23 +157,28 @@ if ($NoLaunch) {
 }
 
 # Wait cleanly for Windows (winlogon) to respawn Medium-IL explorer.exe; NEVER launch explorer.exe elevated.
-$explorerWait = 0
-while (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) -and $explorerWait -lt 15) {
-    Start-Sleep -Milliseconds 200
-    $explorerWait++
-}
-if (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)) {
-    Write-Host "==> Starting unelevated explorer.exe..."
-    $null = & schtasks.exe /run /tn '\Microsoft\Windows\Shell\CreateExplorerShellUnelevatedTask' 2>$null
+$winRustActive = [bool](Get-Process -Name 'topbar', 'rs-shell' -ErrorAction SilentlyContinue)
+if (-not $winRustActive) {
     $explorerWait = 0
-    while (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) -and $explorerWait -lt 10) {
+    while (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) -and $explorerWait -lt 15) {
         Start-Sleep -Milliseconds 200
         $explorerWait++
     }
-    if (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) -and -not $isAdmin) {
-        Start-Process -FilePath 'explorer.exe'
-        Start-Sleep -Seconds 2
+    if (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue)) {
+        Write-Host "==> Starting unelevated explorer.exe..."
+        $null = & schtasks.exe /run /tn '\Microsoft\Windows\Shell\CreateExplorerShellUnelevatedTask' 2>$null
+        $explorerWait = 0
+        while (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) -and $explorerWait -lt 10) {
+            Start-Sleep -Milliseconds 200
+            $explorerWait++
+        }
+        if (-not (Get-Process -Name 'explorer' -ErrorAction SilentlyContinue) -and -not $isAdmin) {
+            Start-Process -FilePath 'explorer.exe'
+            Start-Sleep -Seconds 2
+        }
     }
+} else {
+    Write-Host "==> WinRust shell active; deploying in Standalone-ready mode without launching explorer.exe"
 }
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'

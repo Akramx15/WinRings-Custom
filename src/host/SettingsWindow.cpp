@@ -5214,7 +5214,7 @@ namespace winrings::host
             outResult = 0;
             return true;
         }
-        if (msg == m_impl->taskbarCreatedMsg && m_impl->trayAdded)
+        if (msg == m_impl->taskbarCreatedMsg && m_impl->hostHwnd)
         {
             m_impl->AddTrayIcon();
             // Do not consume TaskbarCreated so Host can still monitor Explorer lifecycle!

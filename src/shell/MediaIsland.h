@@ -21,6 +21,7 @@ namespace winrings
         struct Callbacks
         {
             std::function<int()> getSystemTrayWidthDip;
+            std::function<bool()> isFullWorkAreaPillActive;
             std::function<void(int offsetXPct)> onSaveOffsetXPct;
             std::function<void()> onToggleEnabled;
             std::function<void()> onOpenSettings;

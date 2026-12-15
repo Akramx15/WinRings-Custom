@@ -44,6 +44,11 @@ extern "C" int WINAPI WinRings_RunPreview(void)
     return winrings::ShellController::RunStandalonePreview(g_shellModule);
 }
 
+extern "C" HANDLE WINAPI WinRings_StartStandalone(HWND hostWindow, UINT_PTR attemptCookie)
+{
+    return winrings::ShellController::StartStandalone(g_shellModule, hostWindow, attemptCookie);
+}
+
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** result)
 {
     return winrings::XamlTaskbarCtrl::GetClassObject(clsid, iid, result);

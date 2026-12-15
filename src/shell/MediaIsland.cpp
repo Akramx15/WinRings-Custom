@@ -20,6 +20,7 @@
 #include <cstring>
 
 #include "../shared/SlotMatching.h"
+#include "../shared/StandaloneCompat.h"
 #include "ShellController.h"
 
 namespace winrings
@@ -814,9 +815,21 @@ namespace winrings
         if (m_config.mediaIslandFullscreenMode == MediaIslandFullscreenMode::GamesOnly)
             return false;
 
+        const POINT ptZero{ 0, 0 };
+        HMONITOR primMon = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{ sizeof(mi) };
+        if (!GetMonitorInfoW(primMon, &mi))
+            return false;
+
         HWND tb = FindWindowW(L"Shell_TrayWnd", nullptr);
-        if (!tb || !IsWindowVisible(tb))
-            return true;
+        bool tbValidOnScreen = false;
+        if (tb && IsWindowVisible(tb))
+        {
+            RECT tbRc{};
+            RECT inter{};
+            if (GetWindowRect(tb, &tbRc) && IntersectRect(&inter, &tbRc, &mi.rcMonitor))
+                tbValidOnScreen = true;
+        }
 
         HWND fg = GetForegroundWindow();
         if (!fg || !IsWindowVisible(fg) || IsIconic(fg))
@@ -835,15 +848,12 @@ namespace winrings
             }
         }
 
-        const POINT ptZero{ 0, 0 };
-        HMONITOR primMon = MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY);
         HMONITOR fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         if (fgMon != primMon)
             return false;
 
-        MONITORINFO mi{ sizeof(mi) };
         RECT rcFg{};
-        if (!GetMonitorInfoW(primMon, &mi) || !GetWindowRect(fg, &rcFg))
+        if (!GetWindowRect(fg, &rcFg))
             return false;
 
         const bool coversMonitor =
@@ -854,8 +864,22 @@ namespace winrings
         if (!coversMonitor)
             return false;
 
+        const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+        const LONG_PTR exStyle = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+        const bool hasCaptionStyle = (style & WS_CAPTION) != 0;
+        const bool isZoomed = (IsZoomed(fg) != FALSE);
+        const bool isTopmost = (exStyle & WS_EX_TOPMOST) != 0;
         HWND fgRoot = GetAncestor(fg, GA_ROOTOWNER);
-        return IsWindowAboveInZOrder(fg, tb) || (fgRoot && IsWindowAboveInZOrder(fgRoot, tb));
+        const bool fgAboveTaskbar = tbValidOnScreen &&
+            (IsWindowAboveInZOrder(fg, tb) || (fgRoot && IsWindowAboveInZOrder(fgRoot, tb)));
+
+        return ShouldMediaIslandHideForFullscreenHelper(
+            tbValidOnScreen,
+            coversMonitor,
+            fgAboveTaskbar,
+            hasCaptionStyle,
+            isZoomed,
+            isTopmost);
     }
 
     bool MediaIsland::ShouldBeVisible(const MediaSnapshot& snap) const noexcept
@@ -1071,7 +1095,10 @@ namespace winrings
                 ? static_cast<int>(std::ceil(trayWDip * m_dpiScale))
                 : 0;
             const int bufPx = static_cast<int>(std::round(12.0 * m_dpiScale));
-            const int pillShiftPx = (m_config.fullWorkAreaEnabled && m_config.fullWorkAreaPillClip)
+            const bool pillActive = m_callbacks.isFullWorkAreaPillActive
+                ? m_callbacks.isFullWorkAreaPillActive()
+                : (m_config.fullWorkAreaEnabled && m_config.fullWorkAreaPillClip);
+            const int pillShiftPx = pillActive
                 ? ComputeCenteredPillShiftPx(monW)
                 : 0;
             const int safeRightPx = ComputeMediaIslandSafeRightPx(monRight, monW, trayWPx, bufPx, pillShiftPx);

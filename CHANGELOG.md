@@ -2,6 +2,16 @@
 
 All notable changes to **WinRings** are documented in this file.
 
+## [v4.1.0.0] - 2026-12-15 (Dual-Mode Standalone & WinRust Compatibility)
+
+### Added & Changed
+- **Automatic Standalone Mode (`WinRingsHost.exe` + `WinRingsShell.dll`):**
+  - Added `WinRings_StartStandalone` export and `ShellController::StartStandalone` so `WinRingsShell.dll` runs in-process inside `WinRingsHost.exe` without `explorer.exe` injection, without `TopBarHook`/`XamlTaskbarCtrl`/`FullWorkAreaCtrl`, and without duplicate LL input hooks when `topbar.exe`/`rs-shell.exe` or a custom Winlogon `Shell` is active (or via `--standalone`, or after 3 Explorer-wait retries).
+  - Updated `WindowTracker` (`SetForegroundChangedCallback`, WinRust protected process guard), `MediaIsland` (safe fullscreen/offscreen `Shell_TrayWnd` handling + zero pill-shift in Standalone Mode), `SettingsWindow` (`TaskbarCreated` tray registration), and `Deploy-WinRings.ps1` (skipping `explorer.exe` restart/relaunch when WinRust is running).
+  - Preserved full Explorer Mode (`v4.0.0.0`) automatically when Windows Explorer is the active shell.
+
+---
+
 ## [v4.0.0.0] - 2026-12-01 (Release 4.0 Custom — Unified Upstream v4.0.0 + Custom Fork + Post-Wake/Fullscreen/Game Fixes)
 
 ### Added & Redesigned

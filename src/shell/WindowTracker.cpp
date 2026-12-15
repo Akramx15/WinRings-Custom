@@ -9,6 +9,7 @@
 
 #include "../shared/ElevationUtil.h"
 #include "../shared/RadialMath.h"
+#include "../shared/StandaloneCompat.h"
 #include "../shared/WinRingsIdentity.h"
 #include "ShellController.h"
 
@@ -166,6 +167,7 @@ namespace winrings
         }
         m_iconCache.clear();
         m_mruOrder.clear();
+        m_onForegroundChanged = nullptr;
         m_wicFactory.Reset();
         if (s_instance == this)
             s_instance = nullptr;
@@ -201,6 +203,8 @@ namespace winrings
             m_lastActiveWindow = hwnd;
         }
         PromoteInMru(hwnd);
+        if (m_onForegroundChanged)
+            m_onForegroundChanged(hwnd);
     }
 
     void WindowTracker::OnShellHookMessage(WPARAM eventCode, LPARAM lParam)
@@ -870,6 +874,7 @@ namespace winrings
                 return false;
             const std::wstring fn = FileNameOf(exePath);
             return _wcsicmp(fn.c_str(), L"explorer.exe") == 0 ||
+                IsWinRustProtectedProcessName(fn.c_str()) ||
                 _wcsicmp(fn.c_str(), L"csrss.exe") == 0 ||
                 _wcsicmp(fn.c_str(), L"dwm.exe") == 0 ||
                 _wcsicmp(fn.c_str(), L"winlogon.exe") == 0 ||

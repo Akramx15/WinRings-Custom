@@ -51,6 +51,7 @@ namespace winrings
         std::vector<AppWindowGroup> EnumerateGroupedWindows(HWND ignoreHwnd);
         std::vector<HWND> GetEligibleMruWindows(HWND ignoreHwnd);
         void SetMruFrozen(bool frozen) noexcept { m_mruFrozen = frozen; }
+        void SetForegroundChangedCallback(std::function<void(HWND)> cb) { m_onForegroundChanged = std::move(cb); }
         Microsoft::WRL::ComPtr<IWICBitmapSource> GetShellIconBitmap(const std::wstring& path);
         Microsoft::WRL::ComPtr<IWICBitmapSource> GetStockIconBitmap(int stockIconId);
         IWICImagingFactory* WicFactory() const noexcept { return m_wicFactory.Get(); }
@@ -90,6 +91,7 @@ namespace winrings
         HWND m_lastActiveWindow = nullptr;
         HWND m_previousActiveWindow = nullptr;
         bool m_mruFrozen = false;
+        std::function<void(HWND)> m_onForegroundChanged;
 
         // Non-blocking pointer glide state
         bool m_gliding = false;

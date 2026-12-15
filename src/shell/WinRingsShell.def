@@ -2,5 +2,6 @@ LIBRARY WinRingsShell
 EXPORTS
     WinRings_GetApi
     WinRings_RunPreview
+    WinRings_StartStandalone
     DllGetClassObject PRIVATE
     DllCanUnloadNow PRIVATE

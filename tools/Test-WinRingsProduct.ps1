@@ -73,13 +73,13 @@ if (Test-Path "$root\build\stage\WinRings\WinRingsTools.exe") {
 
 Write-Host '==> [2/5] Checking WinRingsShell.dll exports'
 $exp = (& $dumpbin /exports "$root\build\stage\WinRings\WinRingsShell.dll" 2>&1) | Out-String
-foreach ($req in @('WinRings_GetApi', 'WinRings_RunPreview', 'DllGetClassObject', 'DllCanUnloadNow')) {
+foreach ($req in @('WinRings_GetApi', 'WinRings_RunPreview', 'WinRings_StartStandalone', 'DllGetClassObject', 'DllCanUnloadNow')) {
     if ($exp -notmatch "\b$req\b") {
         throw "Missing required export '$req' in WinRingsShell.dll"
     }
 }
 if ($exp -match 'clr|mscoree') { throw "Unexpected CLR symbol exported" }
-Write-Host '  OK: WinRings_GetApi, WinRings_RunPreview, DllGetClassObject & DllCanUnloadNow verified'
+Write-Host '  OK: WinRings_GetApi, WinRings_RunPreview, WinRings_StartStandalone, DllGetClassObject & DllCanUnloadNow verified'
 
 Write-Host '==> [3/5] Checking --version exit codes'
 foreach ($exe in @(
@@ -121,6 +121,9 @@ int wmain(int argc, wchar_t** argv)
 
     auto previewFn = reinterpret_cast<WinRingsRunPreviewFn>(GetProcAddress(mod, WINRINGS_RUN_PREVIEW_EXPORT_A));
     if (!previewFn) return 19;
+
+    auto standaloneFn = reinterpret_cast<WinRingsStartStandaloneFn>(GetProcAddress(mod, WINRINGS_START_STANDALONE_EXPORT_A));
+    if (!standaloneFn) return 20;
 
     FreeLibrary(mod);
     std::printf("WinRingsAbiProbe: OK\n");

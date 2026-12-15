@@ -46,6 +46,7 @@ enum WinRingsShellStateBits : UINT32
     WINRINGS_STATE_APPS_HIDDEN          = 1u << 6,
     WINRINGS_STATE_MEDIA_ISLAND_ACTIVE  = 1u << 7,
     WINRINGS_STATE_ADMIN_BRIDGE_ACTIVE  = 1u << 8,
+    WINRINGS_STATE_STANDALONE_MODE      = 1u << 9,
 };
 
 #define WINRINGS_COPYDATA_WINDOW_ACTION ((ULONG_PTR)0x57524143u)
@@ -113,6 +114,7 @@ struct WinRingsApi
 
 typedef const WinRingsApi *(WINAPI *WinRingsGetApiFn)(UINT32 requestedAbi);
 typedef int (WINAPI *WinRingsRunPreviewFn)(void);
+typedef HANDLE (WINAPI *WinRingsStartStandaloneFn)(HWND hostWindow, UINT_PTR attemptCookie);
 
 #ifdef __cplusplus
 extern "C"
@@ -127,6 +129,7 @@ extern "C"
 
 WINRINGS_SHELL_API const WinRingsApi *WINAPI WinRings_GetApi(UINT32 requestedAbi);
 WINRINGS_SHELL_API int WINAPI WinRings_RunPreview(void);
+WINRINGS_SHELL_API HANDLE WINAPI WinRings_StartStandalone(HWND hostWindow, UINT_PTR attemptCookie);
 
 #undef WINRINGS_SHELL_API
 

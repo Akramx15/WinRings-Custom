@@ -21,6 +21,7 @@
 
 #include "../shared/CrashGuard.h"
 #include "../shared/ElevationUtil.h"
+#include "../shared/StandaloneCompat.h"
 #include "../shared/WinRingsApi.h"
 #include "../shared/WinRingsConfig.h"
 #include "../shared/WinRingsDeltaIpc.h"
@@ -119,6 +120,10 @@ namespace
         WinRingsHostStatus status = WINRINGS_HOST_STATUS_STARTING;
         HMODULE shellDll = nullptr;
         const WinRingsApi* api = nullptr;
+        WinRingsStartStandaloneFn startStandalone = nullptr;
+        bool forceStandalone = false;
+        bool standaloneMode = false;
+        UniqueHandle standaloneThread;
         ExplorerTarget explorer;
         size_t retryIndex = 0;
         bool pendingToggle = false;
@@ -815,6 +820,70 @@ namespace
         return result.threadId != 0;
     }
 
+    bool IsExternalShellRunningInSession()
+    {
+        DWORD selfSession = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &selfSession))
+            return false;
+
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap == INVALID_HANDLE_VALUE)
+            return false;
+
+        bool found = false;
+        PROCESSENTRY32W pe{ sizeof(pe) };
+        for (BOOL more = Process32FirstW(snap, &pe); more; more = Process32NextW(snap, &pe))
+        {
+            if (!IsExternalShellProcessName(pe.szExeFile))
+                continue;
+            DWORD procSession = 0;
+            if (ProcessIdToSessionId(pe.th32ProcessID, &procSession) && procSession == selfSession)
+            {
+                found = true;
+                break;
+            }
+        }
+        CloseHandle(snap);
+        return found;
+    }
+
+    bool QueryWinlogonShellValue(HKEY root, bool& hasValue, std::wstring& outValue)
+    {
+        hasValue = false;
+        outValue.clear();
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon",
+            0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        {
+            return false;
+        }
+        wchar_t buf[1024]{};
+        DWORD type = 0;
+        DWORD bytes = sizeof(buf);
+        const LONG rc = RegQueryValueExW(key, L"Shell", nullptr, &type,
+            reinterpret_cast<LPBYTE>(buf), &bytes);
+        RegCloseKey(key);
+        if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ))
+            return false;
+        buf[_countof(buf) - 1] = L'\0';
+        if (buf[0] == L'\0')
+            return false;
+        hasValue = true;
+        outValue.assign(buf);
+        return true;
+    }
+
+    bool IsCustomWinlogonShellConfigured()
+    {
+        bool hasValue = false;
+        std::wstring shellVal;
+        if (QueryWinlogonShellValue(HKEY_CURRENT_USER, hasValue, shellVal) && hasValue)
+            return IsCustomWinlogonShellValue(shellVal.c_str());
+        if (QueryWinlogonShellValue(HKEY_LOCAL_MACHINE, hasValue, shellVal) && hasValue)
+            return IsCustomWinlogonShellValue(shellVal.c_str());
+        return false;
+    }
+
     bool LoadShellDllLocally()
     {
         if (g_runtime.shellDll)
@@ -837,16 +906,20 @@ namespace
         auto getApi = reinterpret_cast<WinRingsGetApiFn>(
             GetProcAddress(g_runtime.shellDll, WINRINGS_GET_API_EXPORT_A));
         g_runtime.api = getApi ? getApi(WINRINGS_ABI_VERSION) : nullptr;
+        g_runtime.startStandalone = reinterpret_cast<WinRingsStartStandaloneFn>(
+            GetProcAddress(g_runtime.shellDll, WINRINGS_START_STANDALONE_EXPORT_A));
         if (!g_runtime.api ||
             g_runtime.api->cbSize < sizeof(WinRingsApi) ||
             g_runtime.api->abiVersion != WINRINGS_ABI_VERSION ||
             g_runtime.api->productVersion != WINRINGS_PRODUCT_VERSION ||
-            !g_runtime.api->RequestShutdown)
+            !g_runtime.api->RequestShutdown ||
+            !g_runtime.startStandalone)
         {
             DebugLog(L"WinRingsShell.dll ABI mismatch");
             FreeLibrary(g_runtime.shellDll);
             g_runtime.shellDll = nullptr;
             g_runtime.api = nullptr;
+            g_runtime.startStandalone = nullptr;
             return false;
         }
         return true;
@@ -972,6 +1045,23 @@ namespace
             WaitForSingleObject(g_runtime.explorer.process.get(), 0) == WAIT_TIMEOUT;
     }
 
+    bool IsShellRuntimeAlive()
+    {
+        if (g_runtime.standaloneMode)
+        {
+            return g_runtime.standaloneThread &&
+                WaitForSingleObject(g_runtime.standaloneThread.get(), 0) == WAIT_TIMEOUT;
+        }
+        return ExplorerProcessStillAlive();
+    }
+
+    DWORD ActiveShellPid() noexcept
+    {
+        if (g_runtime.standaloneMode)
+            return GetCurrentProcessId();
+        return g_runtime.explorer.processId;
+    }
+
     void CancelTimers()
     {
         if (!g_runtime.window)
@@ -988,31 +1078,38 @@ namespace
         CancelTimers();
         g_runtime.shellControlWindow = nullptr;
         g_runtime.explorer.clear();
+        if (g_runtime.standaloneThread &&
+            WaitForSingleObject(g_runtime.standaloneThread.get(), 0) != WAIT_TIMEOUT)
+        {
+            g_runtime.standaloneThread.reset();
+        }
+        g_runtime.standaloneMode = false;
         ClearAttemptCookie();
         return true;
     }
 
     bool SendShellCommand(WinRingsCommand cmd, LRESULT* outResult = nullptr)
     {
-        if (!ExplorerProcessStillAlive())
+        if (!IsShellRuntimeAlive())
             return false;
-        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) &&
-            g_runtime.explorer.processId)
+        const DWORD shellPid = ActiveShellPid();
+        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) && shellPid)
         {
-            g_runtime.shellControlWindow = FindShellControlWindow(g_runtime.explorer.processId);
+            g_runtime.shellControlWindow = FindShellControlWindow(shellPid);
             if (g_runtime.shellControlWindow)
             {
-                HostDiagLog(L"Re-resolved shellControlWindow=0x%p for Explorer pid=%lu",
-                    g_runtime.shellControlWindow, g_runtime.explorer.processId);
+                HostDiagLog(L"Re-resolved shellControlWindow=0x%p for shell pid=%lu",
+                    g_runtime.shellControlWindow, shellPid);
             }
         }
         if (!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow))
             return false;
-        if (cmd == WINRINGS_CMD_TOGGLE_RING ||
-            cmd == WINRINGS_CMD_ADMIN_TOGGLE_RING ||
-            cmd == WINRINGS_CMD_OPEN_RING_AT)
+        if (!g_runtime.standaloneMode &&
+            (cmd == WINRINGS_CMD_TOGGLE_RING ||
+             cmd == WINRINGS_CMD_ADMIN_TOGGLE_RING ||
+             cmd == WINRINGS_CMD_OPEN_RING_AT))
         {
-            AllowSetForegroundWindow(g_runtime.explorer.processId);
+            AllowSetForegroundWindow(shellPid);
         }
 
         if (outResult)
@@ -1030,12 +1127,12 @@ namespace
 
     bool ForwardDeltaToShell(const WinRingsDeltaPacket& pkt)
     {
-        if (!ExplorerProcessStillAlive())
+        if (!IsShellRuntimeAlive())
             return false;
-        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) &&
-            g_runtime.explorer.processId)
+        const DWORD shellPid = ActiveShellPid();
+        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) && shellPid)
         {
-            g_runtime.shellControlWindow = FindShellControlWindow(g_runtime.explorer.processId);
+            g_runtime.shellControlWindow = FindShellControlWindow(shellPid);
         }
         if (!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow))
             return false;
@@ -1063,17 +1160,17 @@ namespace
 
     bool SendShellAdminCommand(WinRingsCommand cmd, LPARAM lp = 0) noexcept
     {
-        if (g_runtime.status != WINRINGS_HOST_STATUS_READY || !ExplorerProcessStillAlive())
+        if (g_runtime.status != WINRINGS_HOST_STATUS_READY || !IsShellRuntimeAlive())
             return false;
-        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) &&
-            g_runtime.explorer.processId)
+        const DWORD shellPid = ActiveShellPid();
+        if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) && shellPid)
         {
-            g_runtime.shellControlWindow = FindShellControlWindow(g_runtime.explorer.processId);
+            g_runtime.shellControlWindow = FindShellControlWindow(shellPid);
         }
         if (!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow))
             return false;
-        if (g_runtime.explorer.processId)
-            AllowSetForegroundWindow(g_runtime.explorer.processId);
+        if (shellPid && !g_runtime.standaloneMode)
+            AllowSetForegroundWindow(shellPid);
         return PostMessageW(g_runtime.shellControlWindow, g_runtime.shellCommandMessage,
             static_cast<WPARAM>(cmd), lp) != FALSE;
     }
@@ -1106,6 +1203,8 @@ namespace
 
     void ArmAdminInputBridge()
     {
+        if (g_runtime.standaloneMode)
+            return;
         if (!g_runtime.isElevated || g_runtime.status != WINRINGS_HOST_STATUS_READY || !g_runtime.window)
             return;
 
@@ -1185,7 +1284,7 @@ namespace
 
     bool HandleAdminWindowActionCopyData(HWND senderHwnd, const COPYDATASTRUCT* cds) noexcept
     {
-        if (!g_runtime.isElevated || !cds ||
+        if (g_runtime.standaloneMode || !g_runtime.isElevated || !cds ||
             cds->dwData != WINRINGS_COPYDATA_WINDOW_ACTION ||
             cds->cbData != sizeof(WinRingsAdminWindowActionPayload) ||
             !cds->lpData)
@@ -1337,6 +1436,43 @@ namespace
 
     void ScheduleRetry();
 
+    bool TryStartStandalone()
+    {
+        if (!LoadShellDllLocally() || !g_runtime.startStandalone)
+            return false;
+        if (g_runtime.standaloneThread &&
+            WaitForSingleObject(g_runtime.standaloneThread.get(), 0) == WAIT_TIMEOUT)
+        {
+            return true;
+        }
+        g_runtime.standaloneThread.reset();
+        if (!PublishAttemptCookie())
+            return false;
+
+        g_runtime.standaloneMode = true;
+        g_runtime.explorer.clear();
+        g_runtime.injectionInputGeneration = g_runtime.inputGeneration;
+        g_runtime.inputStateApplied = false;
+        g_runtime.initializationPending = true;
+        g_runtime.activationCommitted = false;
+        g_runtime.authenticatedDisarmed = false;
+        g_runtime.status = WINRINGS_HOST_STATUS_INJECTING;
+
+        HANDLE th = g_runtime.startStandalone(g_runtime.window, g_runtime.attemptCookie);
+        if (!th)
+        {
+            ClearAttemptCookie();
+            g_runtime.standaloneMode = false;
+            g_runtime.initializationPending = false;
+            g_runtime.status = WINRINGS_HOST_STATUS_FAILED;
+            return false;
+        }
+        g_runtime.standaloneThread.reset(th);
+        HostDiagLog(L"Started Standalone shell worker (WinRust/No-Explorer mode)");
+        SetTimer(g_runtime.window, kInjectionTimer, kInjectionTimeoutMs, nullptr);
+        return true;
+    }
+
     bool TryInject()
     {
         if (g_runtime.safetyDisabled)
@@ -1347,12 +1483,29 @@ namespace
         if (!LoadShellDllLocally())
             return false;
 
-        std::wstring dllPath;
-        if (!ResolveSiblingBinary(WINRINGS_SHELL_FILENAME_W, dllPath))
-            return false;
+        const bool extShell = IsExternalShellRunningInSession();
+        const bool customShell = IsCustomWinlogonShellConfigured();
 
         ExplorerTarget target;
-        if (!FindValidatedExplorer(target))
+        bool explorerOk = false;
+        if (!g_runtime.forceStandalone && !extShell && !customShell)
+            explorerOk = FindValidatedExplorer(target);
+
+        const ShellRuntimeMode mode = DecideShellRuntimeMode(
+            g_runtime.forceStandalone,
+            extShell,
+            customShell,
+            explorerOk,
+            g_runtime.retryIndex,
+            3);
+        if (mode == ShellRuntimeMode::Standalone)
+            return TryStartStandalone();
+
+        if (!explorerOk)
+            return false;
+
+        std::wstring dllPath;
+        if (!ResolveSiblingBinary(WINRINGS_SHELL_FILENAME_W, dllPath))
             return false;
 
         bool alreadyMappedExact = false;
@@ -1367,6 +1520,7 @@ namespace
         if (!PublishAttemptCookie())
             return false;
 
+        g_runtime.standaloneMode = false;
         g_runtime.explorer = std::move(target);
         g_runtime.injectionInputGeneration = g_runtime.inputGeneration;
         g_runtime.inputStateApplied = false;
@@ -1451,14 +1605,15 @@ namespace
         g_runtime.status = WINRINGS_HOST_STATUS_STOPPING;
         CancelTimers();
         bool requested = false;
+        const DWORD shellPid = ActiveShellPid();
         if ((!g_runtime.shellControlWindow || !IsWindow(g_runtime.shellControlWindow)) &&
-            ExplorerProcessStillAlive() && g_runtime.explorer.processId)
+            IsShellRuntimeAlive() && shellPid)
         {
-            g_runtime.shellControlWindow = FindShellControlWindow(g_runtime.explorer.processId);
+            g_runtime.shellControlWindow = FindShellControlWindow(shellPid);
             if (g_runtime.shellControlWindow)
             {
-                HostDiagLog(L"IssueShutdownRequest re-resolved shellControlWindow=0x%p for Explorer pid=%lu",
-                    g_runtime.shellControlWindow, g_runtime.explorer.processId);
+                HostDiagLog(L"IssueShutdownRequest re-resolved shellControlWindow=0x%p for shell pid=%lu",
+                    g_runtime.shellControlWindow, shellPid);
             }
         }
         if (g_runtime.shellControlWindow && IsWindow(g_runtime.shellControlWindow) &&
@@ -1470,7 +1625,7 @@ namespace
             requested = SendShellCommand(WINRINGS_CMD_EXIT);
         if (!requested)
         {
-            if (!ExplorerProcessStillAlive())
+            if (!IsShellRuntimeAlive())
             {
                 g_runtime.activationCommitted = false;
                 DestroyWindow(g_runtime.window);
@@ -1511,7 +1666,7 @@ namespace
         g_runtime.retryIndex = 0;
         g_runtime.activationCommitted = true;
         g_runtime.authenticatedDisarmed = false;
-        g_runtime.shellControlWindow = FindShellControlWindow(g_runtime.explorer.processId);
+        g_runtime.shellControlWindow = FindShellControlWindow(ActiveShellPid());
 
         if (g_runtime.replacementPending)
         {
@@ -1560,9 +1715,10 @@ namespace
         g_runtime.ui.NotifyHostStatusChanged();
     }
 
-    void HandleDllStatus(WinRingsDllStatus status, DWORD explorerPid, UINT_PTR cookie)
+    void HandleDllStatus(WinRingsDllStatus status, DWORD shellPid, UINT_PTR cookie)
     {
-        if (!g_runtime.explorer.processId || explorerPid != g_runtime.explorer.processId ||
+        const DWORD expectedPid = ActiveShellPid();
+        if (!expectedPid || shellPid != expectedPid ||
             !cookie || cookie != g_runtime.attemptCookie)
             return;
 
@@ -1608,8 +1764,9 @@ namespace
         DebugLog(L"validated Explorer exited");
         DWORD exitCode = ERROR_GEN_FAILURE;
         GetExitCodeProcess(g_runtime.explorer.process.get(), &exitCode);
+        const bool winRustOrCustomShell = IsExternalShellRunningInSession() || IsCustomWinlogonShellConfigured();
         const bool attempted = g_runtime.initializationPending || g_runtime.activationCommitted;
-        const bool abnormal = attempted && exitCode != ERROR_SUCCESS &&
+        const bool abnormal = !winRustOrCustomShell && attempted && exitCode != ERROR_SUCCESS &&
             !g_runtime.sessionEnding && !g_runtime.authenticatedDisarmed;
         const bool safetyTripped = RecordExplorerExitForCrashGuard(abnormal, exitCode);
 
@@ -1639,6 +1796,40 @@ namespace
         {
             g_runtime.retryIndex = 0;
             BeginConnection(true);
+        }
+        g_runtime.ui.NotifyHostStatusChanged();
+    }
+
+    void HandleStandaloneThreadExit()
+    {
+        if (!g_runtime.standaloneThread ||
+            WaitForSingleObject(g_runtime.standaloneThread.get(), 0) != WAIT_OBJECT_0)
+            return;
+
+        HostDiagLog(L"Standalone shell worker exited");
+        g_runtime.standaloneThread.reset();
+        g_runtime.standaloneMode = false;
+        g_runtime.initializationPending = false;
+        g_runtime.activationCommitted = false;
+        g_runtime.inputStateApplied = false;
+        g_runtime.replacementPending = false;
+        g_runtime.shellControlWindow = nullptr;
+
+        if (g_runtime.exitPending)
+        {
+            ResetConnection();
+            if (g_runtime.window && IsWindow(g_runtime.window))
+                DestroyWindow(g_runtime.window);
+        }
+        else if (g_runtime.sessionEnding)
+        {
+            ResetConnection();
+            g_runtime.status = WINRINGS_HOST_STATUS_STOPPING;
+        }
+        else
+        {
+            ResetConnection();
+            g_runtime.status = WINRINGS_HOST_STATUS_FAILED;
         }
         g_runtime.ui.NotifyHostStatusChanged();
     }
@@ -1790,7 +1981,7 @@ namespace
 
         if (message == g_runtime.taskbarCreatedMessage)
         {
-            if (!g_runtime.exitPending && !ExplorerProcessStillAlive())
+            if (!g_runtime.exitPending && !IsShellRuntimeAlive())
             {
                 g_runtime.retryIndex = 0;
                 g_runtime.activationCommitted = false;
@@ -1964,12 +2155,31 @@ namespace
         Invalid
     };
 
-    LaunchCommand ParseCommand(int argc, wchar_t** argv, bool& outNoTray)
+    LaunchCommand ParseCommand(int argc, wchar_t** argv, bool& outNoTray, bool& outForceStandalone)
     {
         outNoTray = false;
+        outForceStandalone = false;
         if (argc == 1) return LaunchCommand::Host;
+
+        bool allHostFlags = true;
+        for (int i = 1; i < argc; ++i)
+        {
+            if (_wcsicmp(argv[i], L"--no-tray") == 0)
+                outNoTray = true;
+            else if (_wcsicmp(argv[i], L"--standalone") == 0)
+                outForceStandalone = true;
+            else
+            {
+                allHostFlags = false;
+                break;
+            }
+        }
+        if (allHostFlags)
+            return LaunchCommand::Host;
+
+        outNoTray = false;
+        outForceStandalone = false;
         if (argc != 2) return LaunchCommand::Invalid;
-        if (_wcsicmp(argv[1], L"--no-tray") == 0) { outNoTray = true; return LaunchCommand::Host; }
         if (_wcsicmp(argv[1], L"--toggle") == 0) return LaunchCommand::Toggle;
         if (_wcsicmp(argv[1], L"--toggle-topbar") == 0) return LaunchCommand::ToggleTopBar;
         if (_wcsicmp(argv[1], L"--toggle-media-island") == 0) return LaunchCommand::ToggleMediaIsland;
@@ -2027,8 +2237,8 @@ namespace
             const UINT32 packed = static_cast<UINT32>(result);
             const auto hostStatus = static_cast<WinRingsHostStatus>(packed & 0xFFFF);
             const UINT32 bits = (packed >> 16) & 0xFFFF;
-            wchar_t msg[256]{};
-            swprintf_s(msg, L"WinRingsHost: %s (ring=%d paused=%d xaml=%d hook=%d backdrop=%d clock=%d appsHidden=%d media=%d admin=%d)",
+            wchar_t msg[288]{};
+            swprintf_s(msg, L"WinRingsHost: %s (ring=%d paused=%d xaml=%d hook=%d backdrop=%d clock=%d appsHidden=%d media=%d admin=%d standalone=%d)",
                 StatusText(hostStatus),
                 (bits & WINRINGS_STATE_RING_READY) ? 1 : 0,
                 (bits & WINRINGS_STATE_RING_PAUSED) ? 1 : 0,
@@ -2038,7 +2248,8 @@ namespace
                 (bits & WINRINGS_STATE_CLOCK_ACTIVE) ? 1 : 0,
                 (bits & WINRINGS_STATE_APPS_HIDDEN) ? 1 : 0,
                 (bits & WINRINGS_STATE_MEDIA_ISLAND_ACTIVE) ? 1 : 0,
-                (bits & WINRINGS_STATE_ADMIN_BRIDGE_ACTIVE) ? 1 : 0);
+                (bits & WINRINGS_STATE_ADMIN_BRIDGE_ACTIVE) ? 1 : 0,
+                (bits & WINRINGS_STATE_STANDALONE_MODE) ? 1 : 0);
             WriteParentConsole(msg);
             return hostStatus == WINRINGS_HOST_STATUS_READY ? 0 : static_cast<int>(hostStatus);
         }
@@ -2067,7 +2278,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     if (!argv)
         return static_cast<int>(GetLastError());
     bool noTray = false;
-    const LaunchCommand cmd = ParseCommand(argc, argv, noTray);
+    bool forceStandalone = false;
+    const LaunchCommand cmd = ParseCommand(argc, argv, noTray, forceStandalone);
     LocalFree(argv);
 
     if (cmd == LaunchCommand::Version)
@@ -2087,6 +2299,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     g_runtime.instance = instance;
+    g_runtime.forceStandalone = forceStandalone;
     g_runtime.isElevated = IsCurrentProcessElevated();
     g_runtime.hostControlMessage = RegisterWindowMessageW(WINRINGS_HOST_CONTROL_MESSAGE_W);
     g_runtime.shellStatusMessage = RegisterWindowMessageW(WINRINGS_SHELL_STATUS_MESSAGE_W);
@@ -2285,7 +2498,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool running = true;
     while (running)
     {
-        HANDLE handles[1] = { g_runtime.explorer.process.get() };
+        HANDLE waitHandle = g_runtime.standaloneMode
+            ? g_runtime.standaloneThread.get()
+            : g_runtime.explorer.process.get();
+        HANDLE handles[1] = { waitHandle };
         const DWORD handleCount = handles[0] ? 1u : 0u;
         const DWORD waitResult = MsgWaitForMultipleObjectsEx(handleCount,
             handleCount ? handles : nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -2296,7 +2512,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         }
         if (handleCount && waitResult == WAIT_OBJECT_0)
         {
-            HandleExplorerProcessExit();
+            if (g_runtime.standaloneMode)
+                HandleStandaloneThreadExit();
+            else
+                HandleExplorerProcessExit();
             continue;
         }
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
@@ -2315,6 +2534,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     DisarmAdminInputBridge();
     g_runtime.ui.ShutdownTray();
     g_runtime.explorer.clear();
+    if (g_runtime.standaloneThread)
+    {
+        if (g_runtime.shellControlWindow && IsWindow(g_runtime.shellControlWindow))
+        {
+            if (g_runtime.api && g_runtime.api->RequestShutdown)
+                g_runtime.api->RequestShutdown(g_runtime.shellControlWindow);
+            else
+                PostMessageW(g_runtime.shellControlWindow, g_runtime.shellCommandMessage, WINRINGS_CMD_EXIT, 0);
+        }
+        WaitForSingleObject(g_runtime.standaloneThread.get(), 2000);
+        g_runtime.standaloneThread.reset();
+    }
     if (g_runtime.shellDll)
         FreeLibrary(g_runtime.shellDll);
     if (g_runtime.window && IsWindow(g_runtime.window))

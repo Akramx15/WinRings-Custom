@@ -28,13 +28,14 @@
 
 #define WINRINGS_GET_API_EXPORT_A           "WinRings_GetApi"
 #define WINRINGS_RUN_PREVIEW_EXPORT_A       "WinRings_RunPreview"
+#define WINRINGS_START_STANDALONE_EXPORT_A  "WinRings_StartStandalone"
 
 #define WINRINGS_PRODUCT_VERSION_MAJOR      4
-#define WINRINGS_PRODUCT_VERSION_MINOR      0
+#define WINRINGS_PRODUCT_VERSION_MINOR      1
 #define WINRINGS_PRODUCT_VERSION_PATCH      0
 #define WINRINGS_PRODUCT_VERSION_BUILD      0
-#define WINRINGS_PRODUCT_VERSION_STR_A      "4.0.0.0"
-#define WINRINGS_PRODUCT_VERSION_STR_W      L"4.0.0.0"
+#define WINRINGS_PRODUCT_VERSION_STR_A      "4.1.0.0"
+#define WINRINGS_PRODUCT_VERSION_STR_W      L"4.1.0.0"
 
 // Private, unregistered COM class for Win11 XAML diagnostics site.
 inline constexpr CLSID WinRingsXamlDiagClass =

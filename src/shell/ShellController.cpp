@@ -285,9 +285,13 @@ namespace winrings
         class ControllerRuntime
         {
         public:
-            ControllerRuntime(HMODULE shellModule, bool previewMode)
+            ControllerRuntime(HMODULE shellModule, bool previewMode, bool standaloneMode = false,
+                HWND explicitHostWindow = nullptr, UINT_PTR explicitCookie = 0)
                 : m_shellModule(shellModule)
                 , m_previewMode(previewMode)
+                , m_standaloneMode(standaloneMode)
+                , m_explicitHostWindow(explicitHostWindow)
+                , m_explicitCookie(explicitCookie)
             {
             }
 
@@ -341,7 +345,7 @@ namespace winrings
                 }
                 else
                 {
-                    AcquireHostHandshake();
+                    AcquireHostHandshake(m_explicitHostWindow, m_explicitCookie);
                     SetTimer(m_controlHwnd, kWatchdogTimerId, kWatchdogIntervalMs, nullptr);
                     Arm(false);
                 }
@@ -470,7 +474,9 @@ namespace winrings
                         return TRUE;
 
                     case WINRINGS_CMD_EXIT:
-                        Disarm(true, true);
+                        Disarm(!m_standaloneMode, true);
+                        if (m_standaloneMode)
+                            PostQuitMessage(0);
                         return TRUE;
 
                     case WINRINGS_CMD_SUSPEND_INPUT:
@@ -532,7 +538,8 @@ namespace winrings
                         {
                             m_gestures.EnsureDeviceRegistration();
                             m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
-                            m_fullWorkArea.EnsureCenteredPillIfDrifted();
+                            if (!m_standaloneMode)
+                                m_fullWorkArea.EnsureCenteredPillIfDrifted();
 
                             if (!m_input.AreHooksInstalled())
                             {
@@ -552,7 +559,10 @@ namespace winrings
                                     {
                                         if (hookTick == m_watchdogLastMouseHookTick)
                                         {
-                                            if (IsElevatedOrSecureDesktopBlockingMediumHooks(cur))
+                                            const bool blockedByElevationOrDesktop = IsCurrentProcessElevated()
+                                                ? !IsInputDesktopAccessible()
+                                                : IsElevatedOrSecureDesktopBlockingMediumHooks(cur);
+                                            if (blockedByElevationOrDesktop)
                                             {
                                                 m_watchdogMouseStallTicks = 0;
                                             }
@@ -698,7 +708,7 @@ namespace winrings
                     if (m_armed && !m_previewMode)
                     {
                         m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
-                        if (m_config.topBarEnabled)
+                        if (!m_standaloneMode && m_config.topBarEnabled)
                             ApplyTopBarState(true);
                         m_mediaIsland.RefreshLayoutAndVisibility();
                     }
@@ -716,7 +726,7 @@ namespace winrings
                         if (relevantSetting)
                         {
                             m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
-                            if (m_config.topBarEnabled)
+                            if (!m_standaloneMode && m_config.topBarEnabled)
                                 ApplyTopBarState(wp == 0);
                             m_mediaIsland.RefreshLayoutAndVisibility();
                         }
@@ -741,11 +751,11 @@ namespace winrings
                 }
             }
 
-            void AcquireHostHandshake(HWND explicitHostWindow = nullptr)
+            void AcquireHostHandshake(HWND explicitHostWindow = nullptr, UINT_PTR explicitCookie = 0)
             {
                 CleanupHostHandle();
                 m_hostWindow = explicitHostWindow;
-                m_attemptCookie = 0;
+                m_attemptCookie = explicitCookie;
 
                 if (!m_hostWindow)
                 {
@@ -758,8 +768,11 @@ namespace winrings
                 }
                 if (m_hostWindow && IsWindow(m_hostWindow))
                 {
-                    m_attemptCookie = reinterpret_cast<UINT_PTR>(
-                        GetPropW(m_hostWindow, WINRINGS_HOST_ATTEMPT_COOKIE_PROP_W));
+                    if (!m_attemptCookie)
+                    {
+                        m_attemptCookie = reinterpret_cast<UINT_PTR>(
+                            GetPropW(m_hostWindow, WINRINGS_HOST_ATTEMPT_COOKIE_PROP_W));
+                    }
                     DWORD hostPid = 0;
                     GetWindowThreadProcessId(m_hostWindow, &hostPid);
                     if (hostPid)
@@ -791,7 +804,11 @@ namespace winrings
                     hostGone = true;
 
                 if (hostGone)
-                    Disarm(true, false);
+                {
+                    Disarm(!m_standaloneMode, false);
+                    if (m_standaloneMode)
+                        PostQuitMessage(0);
+                }
             }
 
             void Arm(bool forPreview)
@@ -801,6 +818,13 @@ namespace winrings
 
                 m_config = SwitcherConfig::LoadOrCreate();
                 m_tracker.Initialize(m_controlHwnd);
+                m_tracker.SetForegroundChangedCallback([this](HWND fg) {
+                    if (!m_previewMode)
+                    {
+                        m_mediaIsland.OnForegroundChanged();
+                        m_windowSnap.OnWindowCreatedOrActivated(fg);
+                    }
+                });
 
                 RingOverlay::Callbacks overlayCb{};
                 overlayCb.openSettings = [this]() {
@@ -965,19 +989,25 @@ namespace winrings
                     m_windowSnap.Initialize(m_shellModule);
                     m_windowSnap.UpdateConfig(m_config);
                     HWND ctrlHwnd = m_controlHwnd;
-                    m_fullWorkArea.Initialize(
-                        m_shellModule,
-                        m_config,
-                        [this]() {
-                            m_mediaIsland.OnTaskbarVisibilityChanged(m_fullWorkArea.IsTaskbarHidden());
-                        },
-                        [ctrlHwnd]() {
-                            if (ctrlHwnd && IsWindow(ctrlHwnd))
-                                PostMessageW(ctrlHwnd, kMsgPowerOrDisplayResume, 0, 0);
-                        });
+                    if (!m_standaloneMode)
+                    {
+                        m_fullWorkArea.Initialize(
+                            m_shellModule,
+                            m_config,
+                            [this]() {
+                                m_mediaIsland.OnTaskbarVisibilityChanged(m_fullWorkArea.IsTaskbarHidden());
+                            },
+                            [ctrlHwnd]() {
+                                if (ctrlHwnd && IsWindow(ctrlHwnd))
+                                    PostMessageW(ctrlHwnd, kMsgPowerOrDisplayResume, 0, 0);
+                            });
+                    }
                     MediaIsland::Callbacks mediaCb{};
-                    mediaCb.getSystemTrayWidthDip = []() {
-                        return XamlTaskbarCtrl::GetSystemTrayWidthDip();
+                    mediaCb.getSystemTrayWidthDip = [this]() {
+                        return m_standaloneMode ? 0 : XamlTaskbarCtrl::GetSystemTrayWidthDip();
+                    };
+                    mediaCb.isFullWorkAreaPillActive = [this]() {
+                        return !m_standaloneMode && m_config.fullWorkAreaEnabled && m_config.fullWorkAreaPillClip;
                     };
                     mediaCb.onSaveOffsetXPct = [this](int pct) {
                         m_config.mediaIslandOffsetXPct = pct;
@@ -991,11 +1021,14 @@ namespace winrings
                         RequestHostOpenSettings(m_shellModule, m_hostWindow);
                     };
                     m_mediaIsland.Initialize(m_shellModule, m_config, std::move(mediaCb));
-                    m_mediaIsland.OnTaskbarVisibilityChanged(m_fullWorkArea.IsTaskbarHidden());
-                    XamlTaskbarCtrl::SetTrayMetricsCallback([this]() {
-                        if (!m_previewMode)
-                            m_mediaIsland.NotifyLayoutRefresh();
-                    });
+                    m_mediaIsland.OnTaskbarVisibilityChanged(!m_standaloneMode && m_fullWorkArea.IsTaskbarHidden());
+                    if (!m_standaloneMode)
+                    {
+                        XamlTaskbarCtrl::SetTrayMetricsCallback([this]() {
+                            if (!m_previewMode)
+                                m_mediaIsland.NotifyLayoutRefresh();
+                        });
+                    }
 
                     GestureEngine::Callbacks gestureCb{};
                     gestureCb.isRingOpen = [this]() { return m_overlay.IsOpen(); };
@@ -1020,27 +1053,39 @@ namespace winrings
                     };
                     m_gestures.Initialize(m_controlHwnd, m_config, std::move(gestureCb));
 
-                    const bool hookOk = m_config.topBarEnabled ? TopBarHook::Install() : false;
-                    ShellDiagLog(L"ShellCtrl",
-                        L"Arm: Radial Switcher ready (tex=%s theme=%s glass=%d tone=%d topBarEnabled=%d dockTop=%d heightDip=%d hideApps=%d hookInstall=%d)",
-                        ToString(m_config.surfaceTexture), ToString(m_config.theme), m_config.glassLevel, m_config.lightDarkMode,
-                        m_config.topBarEnabled ? 1 : 0, m_config.topBarDockTop ? 1 : 0,
-                        m_config.topBarHeightDip, m_config.topBarHideAppButtons ? 1 : 0,
-                        hookOk ? 1 : 0);
-                    ShellDiagLog(L"ShellCtrl",
-                        L"Custom modules armed: FullWorkArea=%d MediaIsland=%d WinKey=%d DirectSwitch=%d TpClick=%d Shake=%d HotCorner=%d DragSnap=%d",
-                        m_config.fullWorkAreaEnabled ? 1 : 0, m_config.mediaIslandEnabled ? 1 : 0,
-                        m_config.winKeyTrigger ? 1 : 0, m_config.directSwitchEnabled ? 1 : 0,
-                        m_config.touchpadPhysLeftClickTrigger ? 1 : 0, m_config.shakeTriggerEnabled ? 1 : 0,
-                        m_config.hotCornerEnabled ? 1 : 0, m_config.dragToSnapEnabled ? 1 : 0);
+                    if (!m_standaloneMode)
+                    {
+                        const bool hookOk = m_config.topBarEnabled ? TopBarHook::Install() : false;
+                        ShellDiagLog(L"ShellCtrl",
+                            L"Arm: Radial Switcher ready (tex=%s theme=%s glass=%d tone=%d topBarEnabled=%d dockTop=%d heightDip=%d hideApps=%d hookInstall=%d)",
+                            ToString(m_config.surfaceTexture), ToString(m_config.theme), m_config.glassLevel, m_config.lightDarkMode,
+                            m_config.topBarEnabled ? 1 : 0, m_config.topBarDockTop ? 1 : 0,
+                            m_config.topBarHeightDip, m_config.topBarHideAppButtons ? 1 : 0,
+                            hookOk ? 1 : 0);
+                        ShellDiagLog(L"ShellCtrl",
+                            L"Custom modules armed: FullWorkArea=%d MediaIsland=%d WinKey=%d DirectSwitch=%d TpClick=%d Shake=%d HotCorner=%d DragSnap=%d",
+                            m_config.fullWorkAreaEnabled ? 1 : 0, m_config.mediaIslandEnabled ? 1 : 0,
+                            m_config.winKeyTrigger ? 1 : 0, m_config.directSwitchEnabled ? 1 : 0,
+                            m_config.touchpadPhysLeftClickTrigger ? 1 : 0, m_config.shakeTriggerEnabled ? 1 : 0,
+                            m_config.hotCornerEnabled ? 1 : 0, m_config.dragToSnapEnabled ? 1 : 0);
 
-                    XamlTaskbarCtrl::StartAttachment(m_shellModule, m_config, [ctrlHwnd]() {
-                        if (ctrlHwnd && IsWindow(ctrlHwnd))
-                            PostMessageW(ctrlHwnd, kMsgXamlFirstAttached, 0, 0);
-                    });
-                    ++m_topBarDesiredGen;
-                    SetTimer(m_controlHwnd, kTopBarRetryTimerId, 1000, nullptr);
-                    ApplyTopBarState(true);
+                        XamlTaskbarCtrl::StartAttachment(m_shellModule, m_config, [ctrlHwnd]() {
+                            if (ctrlHwnd && IsWindow(ctrlHwnd))
+                                PostMessageW(ctrlHwnd, kMsgXamlFirstAttached, 0, 0);
+                        });
+                        ++m_topBarDesiredGen;
+                        SetTimer(m_controlHwnd, kTopBarRetryTimerId, 1000, nullptr);
+                        ApplyTopBarState(true);
+                    }
+                    else
+                    {
+                        ShellDiagLog(L"ShellCtrl",
+                            L"Standalone mode armed (Explorer/TopBar hooks skipped): MediaIsland=%d WinKey=%d DirectSwitch=%d TpClick=%d Shake=%d HotCorner=%d DragSnap=%d",
+                            m_config.mediaIslandEnabled ? 1 : 0,
+                            m_config.winKeyTrigger ? 1 : 0, m_config.directSwitchEnabled ? 1 : 0,
+                            m_config.touchpadPhysLeftClickTrigger ? 1 : 0, m_config.shakeTriggerEnabled ? 1 : 0,
+                            m_config.hotCornerEnabled ? 1 : 0, m_config.dragToSnapEnabled ? 1 : 0);
+                    }
                 }
 
                 // Install global LL hooks after heavy UI/COM init so hook callbacks never stall at boot.
@@ -1067,8 +1112,9 @@ namespace winrings
                 ShellDiagLog(L"ShellCtrl", L"Disarm(restoreTopBar=%d notifyHost=%d)",
                     restoreTopBar ? 1 : 0, notifyHost ? 1 : 0);
 
-                XamlTaskbarCtrl::SetTrayMetricsCallback(nullptr);
-                if (m_controlHwnd && !m_previewMode)
+                if (!m_standaloneMode)
+                    XamlTaskbarCtrl::SetTrayMetricsCallback(nullptr);
+                if (m_controlHwnd && !m_previewMode && !m_standaloneMode)
                 {
                     KillTimer(m_controlHwnd, kTopBarRetryTimerId);
                     KillTimer(m_controlHwnd, kWakeFollowUpTimerId);
@@ -1085,11 +1131,13 @@ namespace winrings
                 m_input.Uninstall();
                 if (!m_previewMode)
                 {
-                    TopBarHook::RemoveTrayTopLock(m_shellModule);
+                    if (!m_standaloneMode)
+                        TopBarHook::RemoveTrayTopLock(m_shellModule);
                     m_windowSnap.Shutdown();
                     m_gestures.Shutdown();
                     m_mediaIsland.Shutdown();
-                    m_fullWorkArea.Shutdown();
+                    if (!m_standaloneMode)
+                        m_fullWorkArea.Shutdown();
                 }
                 if (m_overlay.IsOpen())
                     m_overlay.Dismiss();
@@ -1097,7 +1145,7 @@ namespace winrings
                 m_appIndex.Shutdown();
                 m_tracker.Shutdown();
 
-                if (restoreTopBar && !m_previewMode)
+                if (restoreTopBar && !m_previewMode && !m_standaloneMode)
                 {
                     XamlTaskbarCtrl::RestoreAll();
                     HMODULE shellMod = m_shellModule;
@@ -1118,8 +1166,8 @@ namespace winrings
 
             void HandleReattach(HWND newHostWindow)
             {
-                Disarm(true, false);
-                AcquireHostHandshake(newHostWindow);
+                Disarm(!m_standaloneMode, false);
+                AcquireHostHandshake(newHostWindow, 0);
                 Arm(false);
             }
 
@@ -1269,12 +1317,15 @@ namespace winrings
                 {
                     m_windowSnap.UpdateConfig(m_config);
                     m_gestures.UpdateConfig(m_config);
-                    m_fullWorkArea.UpdateConfig(m_config);
                     m_mediaIsland.UpdateConfig(m_config);
-                    ++m_topBarDesiredGen;
-                    if (m_config.topBarEnabled && !TopBarHook::IsHooked())
-                        TopBarHook::Install();
-                    ApplyTopBarState(true);
+                    if (!m_standaloneMode)
+                    {
+                        m_fullWorkArea.UpdateConfig(m_config);
+                        ++m_topBarDesiredGen;
+                        if (m_config.topBarEnabled && !TopBarHook::IsHooked())
+                            TopBarHook::Install();
+                        ApplyTopBarState(true);
+                    }
                 }
             }
 
@@ -1370,7 +1421,7 @@ namespace winrings
 
             void SyncTrayTopBarLock()
             {
-                if (m_previewMode)
+                if (m_previewMode || m_standaloneMode)
                     return;
                 HWND ctrlHwnd = m_controlHwnd;
                 const bool wantLock = m_config.topBarEnabled && m_config.topBarDockTop;
@@ -1405,20 +1456,26 @@ namespace winrings
                 m_input.UpdateCachedDpiScale(QueryPrimaryDpiScale());
                 m_watchdogMouseStallTicks = 0;
                 m_watchdogLastMouseHookTick = m_input.LastMouseHookTick();
-                ApplyTopBarState(true);
-                m_fullWorkArea.OnWakeOrUnlockImmediate();
-                m_mediaIsland.RefreshLayoutAndVisibility();
-                m_wakeTaskbarSnapshot = CaptureTaskbarState();
-                if (m_controlHwnd)
+                if (!m_standaloneMode)
                 {
-                    m_wakeFollowUpStep = 0;
-                    SetTimer(m_controlHwnd, kWakeFollowUpTimerId, kWakeVerifyDelaysMs[0], nullptr);
+                    ApplyTopBarState(true);
+                    m_fullWorkArea.OnWakeOrUnlockImmediate();
+                }
+                m_mediaIsland.RefreshLayoutAndVisibility();
+                if (!m_standaloneMode)
+                {
+                    m_wakeTaskbarSnapshot = CaptureTaskbarState();
+                    if (m_controlHwnd)
+                    {
+                        m_wakeFollowUpStep = 0;
+                        SetTimer(m_controlHwnd, kWakeFollowUpTimerId, kWakeVerifyDelaysMs[0], nullptr);
+                    }
                 }
             }
 
             void ApplyTopBarState(bool forceHookReapply)
             {
-                if (m_previewMode)
+                if (m_previewMode || m_standaloneMode)
                     return;
 
                 SyncTrayTopBarLock();
@@ -1480,9 +1537,16 @@ namespace winrings
                     bits |= WINRINGS_STATE_RING_PAUSED;
                 if (m_previewMode)
                     return bits;
-                bits |= XamlTaskbarCtrl::GetStateBits();
-                if (TopBarHook::IsHooked())
-                    bits |= WINRINGS_STATE_TOPBAR_HOOKED;
+                if (m_standaloneMode)
+                {
+                    bits |= WINRINGS_STATE_STANDALONE_MODE;
+                }
+                else
+                {
+                    bits |= XamlTaskbarCtrl::GetStateBits();
+                    if (TopBarHook::IsHooked())
+                        bits |= WINRINGS_STATE_TOPBAR_HOOKED;
+                }
                 if (m_mediaIsland.IsActiveVisible())
                     bits |= WINRINGS_STATE_MEDIA_ISLAND_ACTIVE;
                 return bits;
@@ -1490,6 +1554,9 @@ namespace winrings
 
             HMODULE m_shellModule = nullptr;
             bool m_previewMode = false;
+            bool m_standaloneMode = false;
+            HWND m_explicitHostWindow = nullptr;
+            UINT_PTR m_explicitCookie = 0;
             bool m_armed = false;
             bool m_userPaused = false;
             std::wstring m_activeProfileId = L"default";
@@ -1541,12 +1608,33 @@ namespace winrings
         };
 
         std::atomic<bool> g_explorerStarted{ false };
+        std::atomic<bool> g_standaloneStarted{ false };
+
+        struct StandaloneThreadParams
+        {
+            HMODULE shellModule = nullptr;
+            HWND hostWindow = nullptr;
+            UINT_PTR attemptCookie = 0;
+        };
 
         DWORD WINAPI ExplorerUiThreadProc(void* param)
         {
             HMODULE shellMod = static_cast<HMODULE>(param);
             ControllerRuntime runtime(shellMod, false);
             return static_cast<DWORD>(runtime.Run());
+        }
+
+        DWORD WINAPI StandaloneUiThreadProc(void* param)
+        {
+            std::unique_ptr<StandaloneThreadParams> p(static_cast<StandaloneThreadParams*>(param));
+            DWORD res = 1;
+            if (p)
+            {
+                ControllerRuntime runtime(p->shellModule, false, true, p->hostWindow, p->attemptCookie);
+                res = static_cast<DWORD>(runtime.Run());
+            }
+            g_standaloneStarted.store(false, std::memory_order_release);
+            return res;
         }
     } // namespace
 
@@ -1570,6 +1658,29 @@ namespace winrings
             CloseHandle(th);
         else
             g_explorerStarted.store(false, std::memory_order_release);
+    }
+
+    HANDLE ShellController::StartStandalone(HMODULE shellModule, HWND hostWindow, UINT_PTR attemptCookie)
+    {
+        if (!shellModule || !hostWindow || !IsWindow(hostWindow) || !attemptCookie)
+            return nullptr;
+
+        if (g_standaloneStarted.exchange(true, std::memory_order_acq_rel))
+            return nullptr;
+
+        auto params = std::make_unique<StandaloneThreadParams>();
+        params->shellModule = shellModule;
+        params->hostWindow = hostWindow;
+        params->attemptCookie = attemptCookie;
+
+        HANDLE th = CreateThread(nullptr, 0, StandaloneUiThreadProc, params.get(), 0, nullptr);
+        if (!th)
+        {
+            g_standaloneStarted.store(false, std::memory_order_release);
+            return nullptr;
+        }
+        params.release();
+        return th;
     }
 
     int ShellController::RunStandalonePreview(HMODULE shellModule)
@@ -1602,6 +1713,11 @@ namespace winrings
         HWND ctrlWnd = g_activeControlWindow.load(std::memory_order_acquire);
         const UINT_PTR cookie = g_activeAttemptCookie.load(std::memory_order_acquire);
         if (!hostWnd || !IsWindow(hostWnd) || !ctrlWnd || !IsWindow(ctrlWnd) || !cookie)
+            return false;
+
+        DWORD hostPid = 0;
+        GetWindowThreadProcessId(hostWnd, &hostPid);
+        if (hostPid == GetCurrentProcessId())
             return false;
 
         WinRingsAdminWindowActionPayload payload{};
