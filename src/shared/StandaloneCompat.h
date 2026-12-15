@@ -95,6 +95,19 @@ namespace winrings
         return ShellRuntimeMode::ExplorerInject;
     }
 
+    inline bool ShouldSwitchShellModeLive(
+        bool currentlyStandalone,
+        bool forceStandalone,
+        bool externalShellOrCustom,
+        bool explorerValidated) noexcept
+    {
+        if (!currentlyStandalone && externalShellOrCustom)
+            return true;
+        if (currentlyStandalone && !forceStandalone && !externalShellOrCustom && explorerValidated)
+            return true;
+        return false;
+    }
+
     inline bool ShouldMediaIslandHideForFullscreenHelper(
         bool tbValidOnScreen,
         bool fgCoversPrimaryMonitor,

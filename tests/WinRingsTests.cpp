@@ -1873,6 +1873,14 @@ static void TestStandaloneAndWinRustCompat()
     // MediaIsland fullscreen detection when stock Shell_TrayWnd is visible on screen
     CHECK(!ShouldMediaIslandHideForFullscreenHelper(true, true, false, false, false, false));
     CHECK(ShouldMediaIslandHideForFullscreenHelper(true, true, true, true, true, false));
+
+    // Live runtime mode switching (e.g. WinRust trial / Express / uninstall while Explorer runs)
+    CHECK(ShouldSwitchShellModeLive(false, false, true, true));
+    CHECK(!ShouldSwitchShellModeLive(false, false, false, true));
+    CHECK(!ShouldSwitchShellModeLive(true, false, true, true));
+    CHECK(!ShouldSwitchShellModeLive(true, true, false, true));
+    CHECK(ShouldSwitchShellModeLive(true, false, false, true));
+    CHECK(!ShouldSwitchShellModeLive(true, false, false, false));
 }
 
 int wmain()

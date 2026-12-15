@@ -38,8 +38,10 @@ namespace
     constexpr UINT_PTR kStopTimer = 3;
     constexpr UINT_PTR kAdminWatchdogTimer = 5;
     constexpr UINT_PTR kAdminConfigSyncTimer = 6;
+    constexpr UINT_PTR kExternalShellPollTimer = 7;
     constexpr DWORD kInjectionTimeoutMs = 6000;
     constexpr DWORD kStopTimeoutMs = 5500;
+    constexpr DWORD kExternalShellPollMs = 1500;
     constexpr DWORD kRetryDelayMs[] = { 100, 250, 500, 1000, 2000, 4000, 4000 };
 
     constexpr UINT kMsgAdminShakeTriggered = WM_APP + 101;
@@ -133,6 +135,7 @@ namespace
         bool activationCommitted = false;
         bool initializationPending = false;
         bool replacementPending = false;
+        bool modeSwitchPending = false;
         bool safetyDisabled = false;
         std::array<ULONGLONG, kCrashLoopThreshold> abnormalExplorerExitTimes{};
         DWORD abnormalExplorerExitCount = 0;
@@ -1068,6 +1071,7 @@ namespace
             return;
         KillTimer(g_runtime.window, kRetryTimer);
         KillTimer(g_runtime.window, kInjectionTimer);
+        KillTimer(g_runtime.window, kExternalShellPollTimer);
     }
 
     void DisarmAdminInputBridge();
@@ -1599,6 +1603,19 @@ namespace
         ScheduleRetry();
     }
 
+    void CompleteLiveModeSwitch()
+    {
+        g_runtime.modeSwitchPending = false;
+        g_runtime.retryIndex = 0;
+        if (g_runtime.standaloneThread)
+        {
+            WaitForSingleObject(g_runtime.standaloneThread.get(), 1500);
+            g_runtime.standaloneThread.reset();
+        }
+        BeginConnection(true);
+        g_runtime.ui.NotifyHostStatusChanged();
+    }
+
     void IssueShutdownRequest(bool preserveReplacement = false)
     {
         DisarmAdminInputBridge();
@@ -1628,6 +1645,11 @@ namespace
             if (!IsShellRuntimeAlive())
             {
                 g_runtime.activationCommitted = false;
+                if (g_runtime.modeSwitchPending && !g_runtime.exitPending)
+                {
+                    CompleteLiveModeSwitch();
+                    return;
+                }
                 DestroyWindow(g_runtime.window);
             }
             else
@@ -1678,6 +1700,7 @@ namespace
             return;
         }
         g_runtime.status = WINRINGS_HOST_STATUS_READY;
+        SetTimer(g_runtime.window, kExternalShellPollTimer, kExternalShellPollMs, nullptr);
         ArmAdminInputBridge();
         if (g_runtime.exitPending)
         {
@@ -1744,6 +1767,11 @@ namespace
             g_runtime.activationCommitted = false;
             KillTimer(g_runtime.window, kStopTimer);
             CancelTimers();
+            if (!g_runtime.exitPending && g_runtime.modeSwitchPending)
+            {
+                CompleteLiveModeSwitch();
+                break;
+            }
             if (g_runtime.exitPending)
                 DestroyWindow(g_runtime.window);
             else if (g_runtime.replacementPending)
@@ -1776,6 +1804,11 @@ namespace
         g_runtime.replacementPending = false;
         g_runtime.shellControlWindow = nullptr;
 
+        if (!g_runtime.exitPending && g_runtime.modeSwitchPending)
+        {
+            CompleteLiveModeSwitch();
+            return;
+        }
         if (g_runtime.exitPending)
         {
             ResetConnection();
@@ -1815,6 +1848,11 @@ namespace
         g_runtime.replacementPending = false;
         g_runtime.shellControlWindow = nullptr;
 
+        if (!g_runtime.exitPending && g_runtime.modeSwitchPending)
+        {
+            CompleteLiveModeSwitch();
+            return;
+        }
         if (g_runtime.exitPending)
         {
             ResetConnection();
@@ -2087,8 +2125,38 @@ namespace
             if (wParam == kStopTimer)
             {
                 KillTimer(window, kStopTimer);
+                if (!g_runtime.exitPending && g_runtime.modeSwitchPending)
+                {
+                    CompleteLiveModeSwitch();
+                    return 0;
+                }
                 g_runtime.status = WINRINGS_HOST_STATUS_FAILED;
                 DestroyWindow(window);
+                return 0;
+            }
+            if (wParam == kExternalShellPollTimer)
+            {
+                if (g_runtime.status != WINRINGS_HOST_STATUS_READY ||
+                    g_runtime.exitPending || g_runtime.modeSwitchPending)
+                {
+                    return 0;
+                }
+                const bool extOrCustom = IsExternalShellRunningInSession() || IsCustomWinlogonShellConfigured();
+                bool explorerOk = false;
+                if (g_runtime.standaloneMode && !g_runtime.forceStandalone && !extOrCustom)
+                {
+                    ExplorerTarget probeTarget;
+                    explorerOk = FindValidatedExplorer(probeTarget);
+                }
+                if (ShouldSwitchShellModeLive(
+                    g_runtime.standaloneMode, g_runtime.forceStandalone, extOrCustom, explorerOk))
+                {
+                    HostDiagLog(g_runtime.standaloneMode
+                        ? L"External shell exited and Explorer active -> live switch to Explorer mode"
+                        : L"External shell (WinRust) detected while in Explorer mode -> live switch to Standalone mode");
+                    g_runtime.modeSwitchPending = true;
+                    IssueShutdownRequest(false);
+                }
                 return 0;
             }
             if (wParam == kAdminWatchdogTimer)
