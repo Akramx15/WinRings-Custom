@@ -139,4 +139,45 @@ namespace winrings
             return fgAboveTaskbar;
         return (!fgHasCaptionStyle && !fgIsZoomed) || fgIsTopmost;
     }
+
+    inline bool ShouldAttemptDeElevatedLaunch(
+        bool isProcessElevated,
+        bool runAsAdmin) noexcept
+    {
+        return isProcessElevated && !runAsAdmin;
+    }
+
+    inline bool IsDirectExecutablePath(const std::wstring& path) noexcept
+    {
+        std::wstring s = path;
+        auto isTrimChar = [](wchar_t ch) noexcept {
+            return std::iswspace(ch) != 0 || ch == L'"' || ch == L'\'';
+        };
+        while (!s.empty() && isTrimChar(s.front()))
+            s.erase(s.begin());
+        while (!s.empty() && isTrimChar(s.back()))
+            s.pop_back();
+        if (s.empty())
+            return false;
+        return EndsWithIgnoreCaseW(s, L".exe") ||
+            EndsWithIgnoreCaseW(s, L".com") ||
+            EndsWithIgnoreCaseW(s, L".scr");
+    }
+
+    inline std::wstring BuildDeElevatedCommandLine(
+        const std::wstring& exePath,
+        const std::wstring& arguments)
+    {
+        std::wstring cmd;
+        if (exePath.size() >= 2 && exePath.front() == L'"' && exePath.back() == L'"')
+            cmd = exePath;
+        else
+            cmd = L"\"" + exePath + L"\"";
+        if (!arguments.empty())
+        {
+            cmd.push_back(L' ');
+            cmd += arguments;
+        }
+        return cmd;
+    }
 } // namespace winrings

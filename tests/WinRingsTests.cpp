@@ -1889,6 +1889,24 @@ static void TestStandaloneAndWinRustCompat()
     CHECK(!ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0u, 0x57524E47ull, 0x5752494Eull, false, true));
     CHECK(!ShouldExternalMaskKeyChordSoloModifier(0xE8ul, 0u, 0x57524E47ull, 0x5752494Eull, true, false));
     CHECK(!ShouldExternalMaskKeyChordSoloModifier(VK_SPACE, 0u, 0x57524E47ull, 0x5752494Eull, true, true));
+
+    // De-elevated launch helpers for elevated Standalone WinRingsHost
+    CHECK(ShouldAttemptDeElevatedLaunch(true, false));
+    CHECK(!ShouldAttemptDeElevatedLaunch(true, true));
+    CHECK(!ShouldAttemptDeElevatedLaunch(false, false));
+    CHECK(!ShouldAttemptDeElevatedLaunch(false, true));
+
+    CHECK(IsDirectExecutablePath(L"C:\\Program Files\\App\\app.exe"));
+    CHECK(IsDirectExecutablePath(L"\"C:\\Tools\\run.EXE\" "));
+    CHECK(IsDirectExecutablePath(L"helper.com"));
+    CHECK(IsDirectExecutablePath(L"saver.ScR"));
+    CHECK(!IsDirectExecutablePath(L"C:\\Users\\A\\app.lnk"));
+    CHECK(!IsDirectExecutablePath(L"https://example.com/file.exe/page"));
+    CHECK(!IsDirectExecutablePath(L"   "));
+
+    CHECK(BuildDeElevatedCommandLine(L"C:\\Program Files\\App\\app.exe", L"") == L"\"C:\\Program Files\\App\\app.exe\"");
+    CHECK(BuildDeElevatedCommandLine(L"C:\\Program Files\\App\\app.exe", L"--flag \"val\"") == L"\"C:\\Program Files\\App\\app.exe\" --flag \"val\"");
+    CHECK(BuildDeElevatedCommandLine(L"\"C:\\Program Files\\App\\app.exe\"", L"--flag") == L"\"C:\\Program Files\\App\\app.exe\" --flag");
 }
 
 int wmain()

@@ -5,6 +5,7 @@
 #include <Shellapi.h>
 #include <d2d1_1.h>
 #include <winhttp.h>
+#include <TlHelp32.h>
 #include <algorithm>
 #include <cmath>
 #include <cwctype>
@@ -14,6 +15,7 @@
 #include <unordered_set>
 
 #include "../shared/SearchMatch.h"
+#include "../shared/StandaloneCompat.h"
 #include "AppIndex.h"
 
 namespace winrings
@@ -65,6 +67,183 @@ namespace winrings
                     return;
             }
             aliases.push_back(t);
+        }
+
+        bool EndsWithInsensitiveW(const std::wstring& s, const wchar_t* suffix) noexcept;
+
+        bool IsCurrentProcessElevated() noexcept
+        {
+            HANDLE token = nullptr;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token)
+                return false;
+            TOKEN_ELEVATION elev{};
+            DWORD retLen = 0;
+            const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &retLen);
+            CloseHandle(token);
+            return ok && elev.TokenIsElevated != 0;
+        }
+
+        bool DuplicateMediumPrimaryToken(HANDLE& outPrimaryToken) noexcept
+        {
+            outPrimaryToken = nullptr;
+
+            // Tier 1: UAC split-token linked token of the current elevated process.
+            HANDLE curToken = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &curToken) && curToken)
+            {
+                TOKEN_ELEVATION_TYPE elevType = TokenElevationTypeDefault;
+                DWORD retLen = 0;
+                if (GetTokenInformation(curToken, TokenElevationType, &elevType, sizeof(elevType), &retLen) &&
+                    elevType == TokenElevationTypeFull)
+                {
+                    TOKEN_LINKED_TOKEN linked{};
+                    retLen = 0;
+                    if (GetTokenInformation(curToken, TokenLinkedToken, &linked, sizeof(linked), &retLen) &&
+                        linked.LinkedToken)
+                    {
+                        const BOOL dupOk = DuplicateTokenEx(
+                            linked.LinkedToken, MAXIMUM_ALLOWED, nullptr,
+                            SecurityImpersonation, TokenPrimary, &outPrimaryToken);
+                        CloseHandle(linked.LinkedToken);
+                        if (dupOk && outPrimaryToken)
+                        {
+                            CloseHandle(curToken);
+                            return true;
+                        }
+                        outPrimaryToken = nullptr;
+                    }
+                }
+                CloseHandle(curToken);
+            }
+
+            // Tier 2: Borrow the Medium-IL session shell token (sihost.exe first, explorer.exe fallback).
+            DWORD mySession = 0;
+            if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySession))
+                return false;
+
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == INVALID_HANDLE_VALUE)
+                return false;
+
+            struct TokenDonor
+            {
+                int rank;
+                DWORD pid;
+            };
+            std::vector<TokenDonor> donors;
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe))
+            {
+                do
+                {
+                    int rank = -1;
+                    if (_wcsicmp(pe.szExeFile, L"sihost.exe") == 0)
+                        rank = 0;
+                    else if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0)
+                        rank = 1;
+                    if (rank < 0)
+                        continue;
+
+                    DWORD donorSession = 0;
+                    if (ProcessIdToSessionId(pe.th32ProcessID, &donorSession) && donorSession == mySession)
+                        donors.push_back(TokenDonor{ rank, pe.th32ProcessID });
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+
+            std::sort(donors.begin(), donors.end(), [](const TokenDonor& a, const TokenDonor& b) noexcept {
+                return a.rank < b.rank;
+            });
+
+            for (const auto& donor : donors)
+            {
+                HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, donor.pid);
+                if (!proc)
+                    continue;
+                HANDLE donorToken = nullptr;
+                const BOOL gotToken = OpenProcessToken(
+                    proc, TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY, &donorToken);
+                CloseHandle(proc);
+                if (!gotToken || !donorToken)
+                    continue;
+                const BOOL dupOk = DuplicateTokenEx(
+                    donorToken, MAXIMUM_ALLOWED, nullptr,
+                    SecurityImpersonation, TokenPrimary, &outPrimaryToken);
+                CloseHandle(donorToken);
+                if (dupOk && outPrimaryToken)
+                    return true;
+                outPrimaryToken = nullptr;
+            }
+            return false;
+        }
+
+        bool IsValidDirectoryPath(const std::wstring& path) noexcept
+        {
+            if (path.empty())
+                return false;
+            const DWORD attrs = GetFileAttributesW(path.c_str());
+            return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        }
+
+        std::wstring ParentDirectoryOfPath(const std::wstring& path)
+        {
+            const size_t slash = path.find_last_of(L"\\/");
+            if (slash == std::wstring::npos || slash == 0)
+                return {};
+            if (slash == 2 && path.size() >= 3 && path[1] == L':')
+                return path.substr(0, 3);
+            return path.substr(0, slash);
+        }
+
+        bool LaunchDeElevatedExecutable(
+            const std::wstring& exePath,
+            const std::wstring& arguments,
+            const std::wstring& explicitWorkDir)
+        {
+            HANDLE hPrimary = nullptr;
+            if (!DuplicateMediumPrimaryToken(hPrimary) || !hPrimary)
+                return false;
+
+            std::wstring cmdLine = BuildDeElevatedCommandLine(exePath, arguments);
+            std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+            cmdBuf.push_back(L'\0');
+
+            std::wstring chosenWorkDir;
+            if (IsValidDirectoryPath(explicitWorkDir))
+            {
+                chosenWorkDir = explicitWorkDir;
+            }
+            else
+            {
+                std::wstring parentDir = ParentDirectoryOfPath(exePath);
+                if (IsValidDirectoryPath(parentDir))
+                    chosenWorkDir = std::move(parentDir);
+            }
+            const wchar_t* workDirPtr = chosenWorkDir.empty() ? nullptr : chosenWorkDir.c_str();
+
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            const BOOL ok = CreateProcessWithTokenW(
+                hPrimary, 0, exePath.c_str(), cmdBuf.data(),
+                CREATE_UNICODE_ENVIRONMENT, nullptr, workDirPtr, &si, &pi);
+            CloseHandle(hPrimary);
+            if (!ok)
+                return false;
+
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return true;
+        }
+
+        bool LaunchDeElevatedViaShellHandler(const std::wstring& targetPathOrUrl)
+        {
+            const std::wstring rundll32 = SlotModel::ExpandEnv(L"%SystemRoot%\\System32\\rundll32.exe");
+            if (rundll32.empty())
+                return false;
+            return LaunchDeElevatedExecutable(
+                rundll32, L"url.dll,FileProtocolHandler " + targetPathOrUrl, L"");
         }
 
         bool EndsWithInsensitiveW(const std::wstring& s, const wchar_t* suffix) noexcept
@@ -1091,6 +1270,41 @@ namespace winrings
         const std::wstring expanded = ExpandEnv(pathOrUrl);
         if (expanded.empty())
             return;
+
+        if (ShouldAttemptDeElevatedLaunch(IsCurrentProcessElevated(), runAsAdmin))
+        {
+            if (EndsWithInsensitiveW(expanded, L".lnk"))
+            {
+                std::wstring target;
+                std::wstring lnkArgs;
+                std::wstring workDir;
+                if (ResolveShortcutTarget(expanded, target, lnkArgs, workDir))
+                {
+                    std::wstring mergedArgs = lnkArgs;
+                    if (!arguments.empty())
+                    {
+                        if (!mergedArgs.empty())
+                            mergedArgs.push_back(L' ');
+                        mergedArgs += arguments;
+                    }
+                    if (IsDirectExecutablePath(target) &&
+                        LaunchDeElevatedExecutable(target, mergedArgs, workDir))
+                    {
+                        return;
+                    }
+                }
+            }
+            else if (IsDirectExecutablePath(expanded))
+            {
+                if (LaunchDeElevatedExecutable(expanded, arguments, L""))
+                    return;
+            }
+            else if (arguments.empty())
+            {
+                if (LaunchDeElevatedViaShellHandler(expanded))
+                    return;
+            }
+        }
 
         if (runAsAdmin && EndsWithInsensitiveW(expanded, L".lnk"))
         {
