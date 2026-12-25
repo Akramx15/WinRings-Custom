@@ -6,13 +6,14 @@ This file is the **single source of truth** for any AI coding assistant (Codex, 
 
 ## 1. Repository Identity & Upstream Lineage
 
-- **Fork (`origin`):** `https://github.com/Akramx15/WinRings-Custom` (`main` branch, currently **`v4.0.0.0`**)
-- **Upstream (`upstream`):** `https://github.com/AhmadotEng/WinRings` (synced from **`v4.0.0`**, commit `9282f03`)
+- **Fork (`origin`):** `https://github.com/Akramx15/WinRings-Custom` (`main` branch, currently **`v4.2.0.0`**)
+- **Upstream (`upstream`):** `https://github.com/AhmadotEng/WinRings` (merged through **`v4.2`**, commit `2585f86` / `v4.1.0` + `v4.2`)
 - **Backup Branches:**
+  - `backup/v4.1.0.0-pre-v4.2` (`652172a`) — pre-v4.2 WinRust Standalone + UIPI baseline.
   - `backup/v3.0.7.0` (`b127ac6`) — pre-v4 custom fork baseline.
   - `v2.0.1-custom-backup` (`8cf2b11`) — historical v2 custom fork baseline.
 
-`WinRings-Custom` builds on the pure native **C++17** (`x64`, `/MT`, zero `.NET`) **WinRings v4.0.0** core (single combined `WinRingsHost.exe` tray + Handy-style Direct2D Settings UI, multi-profile `profiles/<id>.json` with built-in `SMenu`, `hiddenFromRing` search-only pins, up to 8 unified `TriggerBinding` slots with `Win`-chord recovery, `SurfaceTexture` runtime switcher, `ContextFlyout`, `SetWindowRgn` cross-process hit clipping, and `WinRingsDeltaIpc`) while preserving 100% of Akram's unified top-bar, `FullWorkArea`, `MediaIsland`, gesture, Drag-to-Snap, and Admin Bridge features.
+`WinRings-Custom` builds on the pure native **C++17** (`x64`, `/MT`, zero `.NET`) **WinRings v4.2** core (single-HWND `TaskbarGlass` / `PureMatte` glass pipeline with `A4SAcrylic` & dual-HWND WCA removed, Orbital Mini-Ring context menu, Click Top App to Hide, concentric curved `DwmThumbPool` PIP previews with expand-on-hover, crisp high-DPI icons, MSIX `shell:AppsFolder\<AUMID>` pinning & update survival, LZMS native installer, single combined `WinRingsHost.exe` tray + Handy-style Direct2D Settings UI, multi-profile `profiles/<id>.json` with built-in `SMenu`, `hiddenFromRing` search-only pins, up to 8 unified `TriggerBinding` slots with `Win`-chord recovery, and `WinRingsDeltaIpc`) while preserving 100% of Akram's **WinRust Standalone Mode** (`StandaloneCompat.h`, live bidirectional Explorer<->Standalone polling, Tier-2 `sihost.exe`/`explorer.exe` de-elevation without `TokenLinkedToken`, VK `0xE8` mask-key solo-Win fix), unified top-bar, `FullWorkArea` (zero-hook `RestoreFullWorkAreaOnly()` + debounced refit), `MediaIsland`, gesture, Drag-to-Snap, and Admin Bridge features.
 
 ---
 
@@ -68,7 +69,7 @@ This file is the **single source of truth** for any AI coding assistant (Codex, 
 3. **Lightweight Performance Budget:**
    - No `.NET`, no managed runtimes, `/MT` static CRT only.
    - `MediaIsland` relies on `SetWinEventHook` (`0 ms`) + a `1000 ms` fallback timer killed when hidden, cached DIB backbuffer, and `UpdateLayeredWindow`-only repaints without 22Hz `HWND_TOPMOST` thrashing.
-   - Respect `disableRingBlur`: when enabled (or `SurfaceTexture::PureMatte`), explicitly hide `m_wcaBackdropHwnd`, shut down `m_acrylicBackdrop`, and force `blurSigma = 0`, `luminosityAlpha = 0`, `noiseOpacity = 0` (`useNoise = false`) in `RingThemeEngine.h` and `RingOverlay.cpp`.
+   - Respect `disableRingBlur`: when enabled (or `SurfaceTexture::PureMatte`), switch to `ActiveBackdropBackend::MatteDComp`, shut down `m_acrylicBackdrop`, and force `blurSigma = 0`, `luminosityAlpha = 0`, `noiseOpacity = 0` (`useNoise = false`) in `RingThemeEngine.h` and `RingOverlay.cpp`.
 4. **Strict `/W4 /WX` & Parenthesization Discipline:**
    - Zero compiler warnings tolerated. Always parenthesize `(std::min)` and `(std::max)` (avoid Windows `min`/`max` macro collisions), explicitly cast `LONG` / `size_t` operands in `std::clamp`, and avoid shadowed locals.
 5. **No Recursive PowerShell Searches:**
@@ -116,12 +117,13 @@ After **any** C++ or build script modification, ALL THREE checks must pass befor
 
 ## 6. Syncing New Upstream `AhmadotEng/WinRings` Releases
 
-When merging a future upstream tag (e.g., `v4.1.0`):
+When merging a future upstream tag (e.g., `v4.3`):
 
 1. `git fetch upstream --tags`
 2. Compare changed upstream files against our fork delta (`git log --oneline upstream/main..main` or diff against custom modules list above).
-3. Keep custom standalone files (`ClockFormat.h`, `TopBarHook.*`, `XamlTaskbarCtrl.*`, `FullWorkAreaCtrl.*`, `GestureEngine.*`, `MediaIsland.*`, `WindowSnapCtrl.*`, `ElevationUtil.h`) and merge upstream improvements into shared/shell/host/setup files (`src/shared/*`, `WinRingsHost.cpp`, `SettingsWindow.*`, `WindowTracker.*`, `InputEngine.*`, `RingOverlay.*`, `ContextFlyout.*`, `SlotModel.*`, `ShellController.cpp`, `WinRingsSetup.*`, `Build-WinRings.ps1`, `Test-WinRingsProduct.ps1`, `WinRingsTests.cpp`).
-4. Run the **Mandatory Build & Verification Gate** (Section 5), bump `WINRINGS_PRODUCT_VERSION_*` in `src/shared/WinRingsIdentity.h`, update `CHANGELOG.md`, `docs/CUSTOM_FEATURES.md`, and `docs/KNOWN_ISSUES.md`, and commit cleanly.
+3. Keep custom standalone files (`StandaloneCompat.h`, `ClockFormat.h`, `TopBarHook.*`, `XamlTaskbarCtrl.*`, `FullWorkAreaCtrl.*`, `GestureEngine.*`, `MediaIsland.*`, `WindowSnapCtrl.*`, `ElevationUtil.h`) and merge upstream improvements into shared/shell/host/setup files (`src/shared/*`, `WinRingsHost.cpp`, `SettingsWindow.*`, `WindowTracker.*`, `InputEngine.*`, `RingOverlay.*`, `ContextFlyout.*`, `SlotModel.*`, `ShellController.cpp`, `WinRingsSetup.*`, `Build-WinRings.ps1`, `Test-WinRingsProduct.ps1`, `WinRingsTests.cpp`).
+4. Never re-introduce `Hooked_SystemParametersInfoW` in `FullWorkAreaCtrl.cpp` or Tier-1 `TokenLinkedToken` in `SlotModel.cpp`.
+5. Run the **Mandatory Build & Verification Gate** (Section 5), bump `WINRINGS_PRODUCT_VERSION_*` in `src/shared/WinRingsIdentity.h`, update `CHANGELOG.md`, `docs/CUSTOM_FEATURES.md`, and `docs/KNOWN_ISSUES.md`, and commit cleanly.
 
 ---
 

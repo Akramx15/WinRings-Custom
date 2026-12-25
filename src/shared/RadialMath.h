@@ -163,14 +163,17 @@ namespace winrings
         double itemSizeDip = 40.0,
         double clearanceDip = 12.0,
         double maxSpanRad = 4.01426,
-        bool alternatingFromCenter = false)
+        bool alternatingFromCenter = false,
+        bool startAtBaseAngle = false)
     {
         IconArcLayout out{};
         const int count = std::clamp(itemCount, 0, 12);
         if (count <= 0)
             return out;
 
-        double arcR = mainRingOuterR + 26.0 + itemSizeDip * 0.5;
+        const double trackWidthDip = itemSizeDip + 16.0; // 40 + 16 = 56 DIP wide continuous concentric arc track
+        constexpr double kConcentricGapDip = 10.0;       // Sleek uniform parallel channel around mainRingOuterR
+        double arcR = mainRingOuterR + kConcentricGapDip + trackWidthDip * 0.5;
         double step = (itemSizeDip + clearanceDip) / arcR;
 
         if (count > 1)
@@ -188,24 +191,31 @@ namespace winrings
         }
 
         out.arcRadius = arcR;
-        out.trackWidthDip = itemSizeDip + 16.0; // 40 + 16 = 56 DIP wide continuous arc track
+        out.trackWidthDip = trackWidthDip;
         out.angles.reserve(static_cast<size_t>(count));
         out.rects.reserve(static_cast<size_t>(count));
 
         double minDelta = 0.0;
         double maxDelta = 0.0;
+        const int mid = (count - 1) / 2;
         for (int i = 0; i < count; ++i)
         {
-            double delta = 0.0;
+            // Keep the arc 100% symmetric around baseAngleRad for both even and odd counts.
+            // When alternatingFromCenter is set (e.g. Downloads), newest items populate center-out
+            // across the exact same symmetric slot grid [0 .. count-1].
+            int slotIdx = i;
             if (alternatingFromCenter)
             {
-                const int offset = (i == 0) ? 0 : ((i + 1) / 2) * ((i % 2 == 1) ? -1 : 1);
-                delta = static_cast<double>(offset) * step;
+                if (i == 0)
+                    slotIdx = mid;
+                else if (count % 2 == 0)
+                    slotIdx = (i % 2 == 1) ? (mid + (i + 1) / 2) : (mid - i / 2);
+                else
+                    slotIdx = (i % 2 == 1) ? (mid - (i + 1) / 2) : (mid + i / 2);
             }
-            else
-            {
-                delta = (static_cast<double>(i) - static_cast<double>(count - 1) * 0.5) * step;
-            }
+            const double delta = startAtBaseAngle
+                ? (static_cast<double>(slotIdx) * step)
+                : ((static_cast<double>(slotIdx) - static_cast<double>(count - 1) * 0.5) * step);
             if (i == 0 || delta < minDelta) minDelta = delta;
             if (i == 0 || delta > maxDelta) maxDelta = delta;
 
@@ -239,6 +249,16 @@ namespace winrings
         return ComputeIconArcLayout(
             centerX, centerY, baseAngleRad, mainOuterR,
             itemCount, badgeSizeDip, 12.0, 4.01426, alternatingFromCenter).rects;
+    }
+
+    inline int StepScrollWindowOffset(int currentOffset, int totalItems, int visibleCount, int wheelDelta) noexcept
+    {
+        const int maxOffset = (std::max)(0, totalItems - (std::max)(1, visibleCount));
+        if (maxOffset <= 0 || wheelDelta == 0)
+            return std::clamp(currentOffset, 0, maxOffset);
+        // Wheel down (negative) scrolls forward toward older items; wheel up (positive) scrolls back to newest.
+        const int step = (wheelDelta < 0) ? 1 : -1;
+        return std::clamp(currentOffset + step, 0, maxOffset);
     }
 
     inline std::vector<RectD> ComputeWindowOuterArcRects(

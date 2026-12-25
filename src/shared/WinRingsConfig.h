@@ -24,14 +24,13 @@ namespace winrings
 
     enum class SurfaceTexture
     {
-        A4SAcrylic,    // Authentic Windows 11 WCA ACCENT_ENABLE_ACRYLICBLURBEHIND
         TaskbarGlass,  // Windows 11 Taskbar / HostBackdrop wide diffusion glass
         PureMatte      // Clean zero-blur tinted surface
     };
 
     enum class RingTheme
     {
-        A4S,       // Legacy alias -> A4SAcrylic
+        Default,   // Legacy alias -> TaskbarGlass
         DarkWood,  // Legacy alias -> PureMatte
         Blue       // Legacy alias -> TaskbarGlass + #142A52
     };
@@ -147,21 +146,24 @@ namespace winrings
         double ringRadiusDip = 115.0;
         double iconSizeDip = 44.0;
         double thumbnailScale = 1.0;
+        bool pipHoverZoomEnabled = true;
+        double pipHoverZoomScale = 1.25;
         bool disableOpeningAnimation = true;
         WindowViewMode windowViewMode = WindowViewMode::OuterArc;
         bool fanOutSingleWindow = true;
 
-        SurfaceTexture surfaceTexture = SurfaceTexture::A4SAcrylic;
+        SurfaceTexture surfaceTexture = SurfaceTexture::TaskbarGlass;
         bool useCustomSurfaceColor = false;
         std::wstring surfaceColor = L"#202020";
         bool autoLightDark = false;
         bool autoWindowsAccent = false;
 
-        RingTheme theme = RingTheme::A4S;
+        RingTheme theme = RingTheme::Default;
         int glassLevel = 50;
         int lightDarkMode = 0;
         std::wstring accentColor = L"#0078D4";
         bool pointerFollow = true;
+        bool clickActiveAppToMinimize = true;
         bool shiftCenterOnActiveMonitor = true;
         bool includeUnpinnedRunningApps = true;
         int maxSlots = 14;

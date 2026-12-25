@@ -12,8 +12,10 @@
 #include <unordered_set>
 
 #include "../shared/ElevationUtil.h"
+#include "../shared/IconScaleMath.h"
 #include "../shared/SearchMatch.h"
 #include "../shared/SettingsLayoutMath.h"
+#include "../shared/WindowVisibilityMath.h"
 #include "../shared/WinRingsDeltaIpc.h"
 #include "../shared/WinRingsIdentity.h"
 #include "AppIndex.h"
@@ -23,7 +25,7 @@ namespace winrings
 {
     namespace
     {
-        constexpr double kOverlayDip = 760.0;
+        constexpr double kOverlayDip = 1080.0;
         constexpr double kCenterDip = kOverlayDip * 0.5;
         constexpr UINT_PTR kAnimTimerId = 101;
         constexpr UINT kAnimIntervalMs = 16;
@@ -31,24 +33,6 @@ namespace winrings
         constexpr double kIdleSlotScale = 0.90;
         constexpr double kSelectedSlotScale = 1.20;
         constexpr double kSearchMouseUnlockDip = 4.0;
-        constexpr wchar_t kWcaBackdropClass[] = L"WinRings.WcaBackdrop.v1";
-
-        struct WcaAccentPolicy
-        {
-            int state;
-            int flags;
-            DWORD gradientColor;
-            int animationId;
-        };
-
-        struct WcaAttrData
-        {
-            DWORD attrib;
-            PVOID pvData;
-            SIZE_T cbData;
-        };
-
-        using SetWindowCompositionAttributeFn = BOOL (WINAPI*)(HWND, WcaAttrData*);
 
         inline uint64_t HashMix(uint64_t h, uint64_t v) noexcept
         {
@@ -131,12 +115,11 @@ namespace winrings
             WINRINGS_OVERLAY_CLASS_W,
             L"WinRings Overlay",
             WS_POPUP,
-            0, 0, 760, 760,
+            0, 0, static_cast<int>(kOverlayDip), static_cast<int>(kOverlayDip),
             nullptr, nullptr, m_instance, this);
         if (!m_hwnd)
             return false;
-
-        m_wcaBackdropActive = CreateWcaBackdropWindow();
+        UpdateOverlayHitRegion();
 
         if (!CreateGraphicsDevices())
             return false;
@@ -170,7 +153,6 @@ namespace winrings
         }
         m_thumbPool.Shutdown();
         ReleaseGraphicsDevices();
-        DestroyWcaBackdropWindow();
         if (m_hwnd)
         {
             DestroyWindow(m_hwnd);
@@ -178,370 +160,18 @@ namespace winrings
         }
     }
 
-    LRESULT CALLBACK RingOverlay::WcaBackdropWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-    {
-        switch (msg)
-        {
-        case WM_ERASEBKGND:
-            return 1;
-        case WM_NCHITTEST:
-            return HTTRANSPARENT;
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
-        case WM_PAINT:
-        {
-            // BPPF_ERASE clears the 32-bit surface to alpha=0 so native WCA ACCENT_ENABLE_ACRYLICBLURBEHIND
-            // composites directly with zero GDI fill interference.
-            PAINTSTRUCT ps{};
-            HDC hdc = BeginPaint(hwnd, &ps);
-            BP_PAINTPARAMS pp{ sizeof(pp), BPPF_ERASE, nullptr, nullptr };
-            HDC memDc = nullptr;
-            if (HPAINTBUFFER hbp = BeginBufferedPaint(hdc, &ps.rcPaint, BPBF_TOPDOWNDIB, &pp, &memDc))
-                EndBufferedPaint(hbp, TRUE);
-            EndPaint(hwnd, &ps);
-            return 0;
-        }
-        default:
-            break;
-        }
-        return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-
-    bool RingOverlay::CreateWcaBackdropWindow()
-    {
-        DestroyWcaBackdropWindow();
-
-        HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        auto setComp = user32
-            ? reinterpret_cast<SetWindowCompositionAttributeFn>(GetProcAddress(user32, "SetWindowCompositionAttribute"))
-            : nullptr;
-        if (!setComp)
-            return false;
-
-        if (!m_bufferedPaintInit)
-        {
-            BufferedPaintInit();
-            m_bufferedPaintInit = true;
-        }
-
-        if (!m_wcaClassRegistered)
-        {
-            WNDCLASSEXW wc{ sizeof(wc) };
-            wc.lpfnWndProc = WcaBackdropWndProc;
-            wc.hInstance = m_instance;
-            wc.hbrBackground = nullptr;
-            wc.lpszClassName = kWcaBackdropClass;
-            if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
-                return false;
-            m_wcaClassRegistered = true;
-        }
-
-        m_wcaBackdropHwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
-            kWcaBackdropClass,
-            L"",
-            WS_POPUP,
-            0, 0, 760, 760,
-            nullptr, nullptr, m_instance, nullptr);
-        if (!m_wcaBackdropHwnd)
-            return false;
-
-        // Suppress square DWM rounding and square outer border on the 760x760 bounding HWND;
-        // SetWindowRgn clips WCA acrylic precisely to the ring annulus, outer arc, and pills.
-        const int noRound = 1; // DWMWCP_DONOTROUND
-        DwmSetWindowAttribute(m_wcaBackdropHwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &noRound, sizeof(noRound));
-        const DWORD noBorder = 0xFFFFFFFEu; // DWMWA_COLOR_NONE
-        DwmSetWindowAttribute(m_wcaBackdropHwnd, 34 /* DWMWA_BORDER_COLOR */, &noBorder, sizeof(noBorder));
-
-        BOOL forceActive = TRUE;
-        WcaAttrData activeData{ 15 /* WCA_FORCE_ACTIVEWINDOW_APPEARANCE */, &forceActive, sizeof(forceActive) };
-        setComp(m_wcaBackdropHwnd, &activeData);
-
-        m_lastWcaState = -1;
-        m_lastWcaGradColor = 0;
-        m_lastWcaDark = -1;
-        m_lastWcaRegionHash = 0;
-        UpdateWcaMaterial(BuildThemeColors());
-        return (m_lastWcaState >= 0);
-    }
-
-    void RingOverlay::DestroyWcaBackdropWindow()
-    {
-        if (m_wcaBackdropHwnd)
-        {
-            DestroyWindow(m_wcaBackdropHwnd);
-            m_wcaBackdropHwnd = nullptr;
-        }
-        m_wcaBackdropActive = false;
-        m_lastWcaState = -1;
-        m_lastWcaGradColor = 0;
-        m_lastWcaDark = -1;
-        m_lastWcaRegionHash = 0;
-        if (m_bufferedPaintInit)
-        {
-            BufferedPaintUnInit();
-            m_bufferedPaintInit = false;
-        }
-    }
-
-    void RingOverlay::UpdateWcaMaterial(const ThemeColors& tc)
-    {
-        if (!m_wcaBackdropHwnd)
-            return;
-
-        const BYTE r = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(tc.tintR * 255.0f)), 0, 255));
-        const BYTE g = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(tc.tintG * 255.0f)), 0, 255));
-        const BYTE b = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(tc.tintB * 255.0f)), 0, 255));
-        const BYTE a = static_cast<BYTE>(std::clamp(static_cast<int>(std::lround(tc.tintAlpha * 255.0f)), 2, 255));
-        const DWORD gradColor = (static_cast<DWORD>(a) << 24) | RGB(r, g, b);
-        const int state = (tc.blurSigma > 1.0f) ? 4 /* ACCENT_ENABLE_ACRYLICBLURBEHIND */ : 2 /* ACCENT_ENABLE_TRANSPARENTGRADIENT */;
-        const int darkVal = tc.isLightText ? 1 : 0;
-
-        if (state == m_lastWcaState && gradColor == m_lastWcaGradColor && darkVal == m_lastWcaDark)
-            return;
-
-        const BOOL dark = darkVal ? TRUE : FALSE;
-        DwmSetWindowAttribute(m_wcaBackdropHwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-
-        HMODULE user32 = GetModuleHandleW(L"user32.dll");
-        auto setComp = user32
-            ? reinterpret_cast<SetWindowCompositionAttributeFn>(GetProcAddress(user32, "SetWindowCompositionAttribute"))
-            : nullptr;
-        if (!setComp)
-            return;
-
-        BOOL forceActive = TRUE;
-        WcaAttrData activeData{ 15 /* WCA_FORCE_ACTIVEWINDOW_APPEARANCE */, &forceActive, sizeof(forceActive) };
-        setComp(m_wcaBackdropHwnd, &activeData);
-
-        WcaAccentPolicy policy{ state, 0x13, gradColor, 0 };
-        WcaAttrData accentData{ 19 /* WCA_ACCENT_POLICY */, &policy, sizeof(policy) };
-        if (setComp(m_wcaBackdropHwnd, &accentData))
-        {
-            m_lastWcaState = state;
-            m_lastWcaGradColor = gradColor;
-            m_lastWcaDark = darkVal;
-            InvalidateRect(m_wcaBackdropHwnd, nullptr, FALSE);
-        }
-    }
-
-    void RingOverlay::UpdateWcaRegion(float dpiScale, float openScale, float outerR, float holeR,
-        bool hasCurvedArc, bool hasQuery, const D2D1_ROUNDED_RECT& searchPill,
-        bool hasSummary, const D2D1_ROUNDED_RECT& centerPill)
-    {
-        if (!m_wcaBackdropHwnd)
-            return;
-
-        auto dipToPx = [&](double v) -> double {
-            return (kCenterDip + (v - kCenterDip) * static_cast<double>(openScale)) * static_cast<double>(dpiScale);
-        };
-        const double cxPx = kCenterDip * static_cast<double>(dpiScale);
-        const double cyPx = kCenterDip * static_cast<double>(dpiScale);
-        const double scalePx = static_cast<double>(dpiScale) * static_cast<double>(openScale);
-
-        uint64_t h = 0x517CC1B727220A95ULL;
-        h = HashMix(h, static_cast<uint64_t>(std::llround(dpiScale * 100.0f)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(openScale * 1000.0f)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(outerR * 4.0f)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(holeR * 4.0f)));
-        h = HashMix(h, hasCurvedArc ? 1ULL : 0ULL);
-        if (hasCurvedArc)
-        {
-            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.arcRadius * 4.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.startAngleRad * 1000.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.endAngleRad * 1000.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.trackWidthDip * 4.0)));
-        }
-        if ((m_expandedSlotIndex >= 0 || m_searchArcActive) && !m_submenuCards.empty())
-        {
-            for (const auto& card : m_submenuCards)
-            {
-                if (!card.window)
-                    continue;
-                h = HashMix(h, static_cast<uint64_t>(std::llround(card.boundsDip.left * 2.0)));
-                h = HashMix(h, static_cast<uint64_t>(std::llround(card.boundsDip.top * 2.0)));
-                h = HashMix(h, static_cast<uint64_t>(std::llround(card.boundsDip.width * 2.0)));
-                h = HashMix(h, static_cast<uint64_t>(std::llround(card.boundsDip.height * 2.0)));
-                h = HashMix(h, static_cast<uint64_t>(std::llround(card.currentScale * 100.0)));
-            }
-        }
-        h = HashMix(h, m_dragActive ? 1ULL : 0ULL);
-        h = HashMix(h, hasQuery ? 1ULL : 0ULL);
-        if (hasQuery)
-        {
-            h = HashMix(h, static_cast<uint64_t>(std::llround(searchPill.rect.left * 2.0f)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(searchPill.rect.top * 2.0f)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(searchPill.rect.right * 2.0f)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(searchPill.rect.bottom * 2.0f)));
-        }
-        h = HashMix(h, hasSummary ? 1ULL : 0ULL);
-        if (hasSummary)
-        {
-            h = HashMix(h, static_cast<uint64_t>(std::llround(centerPill.rect.left * 2.0f)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(centerPill.rect.top * 2.0f)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(centerPill.rect.right * 2.0f)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(centerPill.rect.bottom * 2.0f)));
-        }
-
-        if (h == m_lastWcaRegionHash)
-            return;
-
-        const double outerPx = (std::max)(2.0, static_cast<double>(outerR) * scalePx - 1.0);
-        const double holePx = (std::max)(1.0, static_cast<double>(holeR) * scalePx + 1.0);
-
-        HRGN combined = CreateEllipticRgn(
-            static_cast<int>(std::lround(cxPx - outerPx)),
-            static_cast<int>(std::lround(cyPx - outerPx)),
-            static_cast<int>(std::lround(cxPx + outerPx)) + 1,
-            static_cast<int>(std::lround(cyPx + outerPx)) + 1);
-        if (!combined)
-            return;
-
-        if (holePx < outerPx - 1.0)
-        {
-            HRGN inner = CreateEllipticRgn(
-                static_cast<int>(std::lround(cxPx - holePx)),
-                static_cast<int>(std::lround(cyPx - holePx)),
-                static_cast<int>(std::lround(cxPx + holePx)) + 1,
-                static_cast<int>(std::lround(cyPx + holePx)) + 1);
-            if (inner)
-            {
-                CombineRgn(combined, combined, inner, RGN_DIFF);
-                DeleteObject(inner);
-            }
-        }
-
-        auto addRoundRect = [&](double lDip, double tDip, double rDip, double bDip, double radDip) {
-            const int l = static_cast<int>(std::lround(dipToPx(lDip) + 1.0));
-            const int t = static_cast<int>(std::lround(dipToPx(tDip) + 1.0));
-            const int r = static_cast<int>(std::lround(dipToPx(rDip) - 1.0)) + 1;
-            const int b = static_cast<int>(std::lround(dipToPx(bDip) - 1.0)) + 1;
-            const int d = (std::max)(2, static_cast<int>(std::lround(radDip * 2.0 * scalePx)));
-            if (r > l && b > t)
-            {
-                if (HRGN rr = CreateRoundRectRgn(l, t, r, b, d, d))
-                {
-                    CombineRgn(combined, combined, rr, RGN_OR);
-                    DeleteObject(rr);
-                }
-            }
-        };
-
-        if (hasCurvedArc && m_submenuArcLayout.trackWidthDip > 2.0)
-        {
-            const double arcR = m_submenuArcLayout.arcRadius * scalePx;
-            const double halfW = (std::max)(1.0, m_submenuArcLayout.trackWidthDip * 0.5 * scalePx - 1.0);
-            const double a0 = m_submenuArcLayout.startAngleRad;
-            const double a1 = m_submenuArcLayout.endAngleRad;
-            const double acx = cxPx;
-            const double acy = cyPx;
-
-            if (std::abs(a1 - a0) < 0.01)
-            {
-                const double ex = acx + arcR * std::cos(a0);
-                const double ey = acy + arcR * std::sin(a0);
-                if (HRGN cap = CreateEllipticRgn(
-                    static_cast<int>(std::lround(ex - halfW)),
-                    static_cast<int>(std::lround(ey - halfW)),
-                    static_cast<int>(std::lround(ex + halfW)) + 1,
-                    static_cast<int>(std::lround(ey + halfW)) + 1))
-                {
-                    CombineRgn(combined, combined, cap, RGN_OR);
-                    DeleteObject(cap);
-                }
-            }
-            else
-            {
-                constexpr int kArcSteps = 44;
-                constexpr int kCapSteps = 14;
-                std::vector<POINT> pts;
-                pts.reserve(static_cast<size_t>((kArcSteps + 1) * 2 + (kCapSteps + 1) * 2));
-                const double rOut = arcR + halfW;
-                const double rIn = (std::max)(1.0, arcR - halfW);
-                const double dir = (a1 >= a0) ? 1.0 : -1.0;
-
-                for (int i = 0; i <= kArcSteps; ++i)
-                {
-                    const double ang = a0 + (a1 - a0) * (static_cast<double>(i) / kArcSteps);
-                    pts.push_back(POINT{
-                        static_cast<LONG>(std::lround(acx + rOut * std::cos(ang))),
-                        static_cast<LONG>(std::lround(acy + rOut * std::sin(ang)))
-                    });
-                }
-                const double c1x = acx + arcR * std::cos(a1);
-                const double c1y = acy + arcR * std::sin(a1);
-                for (int i = 1; i < kCapSteps; ++i)
-                {
-                    const double ang = a1 + dir * kPi * (static_cast<double>(i) / kCapSteps);
-                    pts.push_back(POINT{
-                        static_cast<LONG>(std::lround(c1x + halfW * std::cos(ang))),
-                        static_cast<LONG>(std::lround(c1y + halfW * std::sin(ang)))
-                    });
-                }
-                for (int i = kArcSteps; i >= 0; --i)
-                {
-                    const double ang = a0 + (a1 - a0) * (static_cast<double>(i) / kArcSteps);
-                    pts.push_back(POINT{
-                        static_cast<LONG>(std::lround(acx + rIn * std::cos(ang))),
-                        static_cast<LONG>(std::lround(acy + rIn * std::sin(ang)))
-                    });
-                }
-                const double c0x = acx + arcR * std::cos(a0);
-                const double c0y = acy + arcR * std::sin(a0);
-                for (int i = 1; i < kCapSteps; ++i)
-                {
-                    const double ang = a0 + dir * kPi + dir * kPi * (static_cast<double>(i) / kCapSteps);
-                    pts.push_back(POINT{
-                        static_cast<LONG>(std::lround(c0x + halfW * std::cos(ang))),
-                        static_cast<LONG>(std::lround(c0y + halfW * std::sin(ang)))
-                    });
-                }
-                if (HRGN arcRgn = CreatePolygonRgn(pts.data(), static_cast<int>(pts.size()), WINDING))
-                {
-                    CombineRgn(combined, combined, arcRgn, RGN_OR);
-                    DeleteObject(arcRgn);
-                }
-            }
-        }
-
-        if ((m_expandedSlotIndex >= 0 || m_searchArcActive) && !m_submenuCards.empty())
-        {
-            for (const auto& card : m_submenuCards)
-            {
-                if (!card.window)
-                    continue;
-                const double cx = card.boundsDip.left + card.boundsDip.width * 0.5;
-                const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
-                const double hw = card.boundsDip.width * 0.5 * card.currentScale;
-                const double hh = card.boundsDip.height * 0.5 * card.currentScale;
-                addRoundRect(cx - hw, cy - hh, cx + hw, cy + hh, 8.0);
-            }
-        }
-
-        if (hasQuery)
-            addRoundRect(searchPill.rect.left, searchPill.rect.top, searchPill.rect.right, searchPill.rect.bottom, searchPill.radiusX);
-        if (hasSummary)
-            addRoundRect(centerPill.rect.left, centerPill.rect.top, centerPill.rect.right, centerPill.rect.bottom, centerPill.radiusX);
-
-        if (SetWindowRgn(m_wcaBackdropHwnd, combined, TRUE))
-            m_lastWcaRegionHash = h;
-        else
-            DeleteObject(combined);
-    }
-
     void RingOverlay::SetConfig(const SwitcherConfig& config)
     {
+        const bool pipScaleChanged = std::abs(m_config.thumbnailScale - config.thumbnailScale) > 0.005;
+        const bool pipHoverChanged =
+            (m_config.pipHoverZoomEnabled != config.pipHoverZoomEnabled) ||
+            (std::abs(m_config.pipHoverZoomScale - config.pipHoverZoomScale) > 0.005);
         const bool geomChanged =
             std::abs(m_config.ringRadiusDip - config.ringRadiusDip) > 0.1 ||
             std::abs(m_config.iconSizeDip - config.iconSizeDip) > 0.1 ||
             std::abs(m_config.deadzoneDip - config.deadzoneDip) > 0.1 ||
-            std::abs(m_config.thumbnailScale - config.thumbnailScale) > 0.01;
+            pipScaleChanged;
         m_config = config;
-        if ((m_config.disableRingBlur || m_config.surfaceTexture == SurfaceTexture::PureMatte) &&
-            m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
-        {
-            ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
-        }
         if (m_isOpen)
         {
             if (geomChanged)
@@ -549,7 +179,30 @@ namespace winrings
                 UpdateDpiAndPosition(
                     static_cast<int>(std::llround(m_centerScreenPhysical.x)),
                     static_cast<int>(std::llround(m_centerScreenPhysical.y)));
-                m_lastWcaRegionHash = 0;
+                if (pipScaleChanged && m_expandedSlotIndex >= 0 && !m_submenuHasArcTrack)
+                {
+                    const int openIdx = m_expandedSlotIndex;
+                    const PointD savedOrigin = m_corridorOriginDip;
+                    ClearSubmenu();
+                    OpenSubmenuForSlot(openIdx, savedOrigin);
+                }
+                UpdateOverlayHitRegion();
+            }
+            else if (pipHoverChanged && m_expandedSlotIndex >= 0 && !m_submenuCards.empty() && !m_submenuHasArcTrack)
+            {
+                const double pipTarget = ResolveTargetPipHoverScale(
+                    m_config.pipHoverZoomEnabled && !m_submenuIsTitleColumn,
+                    m_config.pipHoverZoomScale);
+                for (size_t i = 0; i < m_submenuCards.size(); ++i)
+                {
+                    if (m_submenuCards[i].window)
+                    {
+                        m_submenuCards[i].targetScale = (static_cast<int>(i) == m_selectedSubIndex) ? pipTarget : 1.0;
+                        m_submenuCards[i].currentScale = m_submenuCards[i].targetScale;
+                    }
+                }
+                RefreshActiveSubmenuCardRects();
+                SyncDwmThumbnails();
                 UpdateOverlayHitRegion();
             }
             Render();
@@ -579,7 +232,6 @@ namespace winrings
             return;
 
         m_d2dBitmapCache.clear();
-        m_lastWcaRegionHash = 0;
         m_visibleSlots = m_allSlots;
         m_slotSearchMatched.assign(m_visibleSlots.size(), true);
         m_slotScales.assign(m_visibleSlots.size(), kIdleSlotScale);
@@ -588,7 +240,6 @@ namespace winrings
             UpdateDpiAndPosition(
                 static_cast<int>(std::llround(m_centerScreenPhysical.x)),
                 static_cast<int>(std::llround(m_centerScreenPhysical.y)));
-            m_lastWcaRegionHash = 0;
         }
         RebuildLayoutAfterFilter();
     }
@@ -648,13 +299,10 @@ namespace winrings
         const bool matteOnly = effectiveCfg.disableRingBlur || (desired == SurfaceTexture::PureMatte);
         const ActiveBackdropBackend targetBackend = matteOnly
             ? ActiveBackdropBackend::MatteDComp
-            : (desired == SurfaceTexture::TaskbarGlass
-                ? ActiveBackdropBackend::TaskbarComposition
-                : ActiveBackdropBackend::WcaDualHwnd);
+            : ActiveBackdropBackend::TaskbarComposition;
 
         if (m_activeBackend == targetBackend &&
-            ((targetBackend == ActiveBackdropBackend::WcaDualHwnd && m_wcaBackdropActive && m_dcompDevice) ||
-             (targetBackend == ActiveBackdropBackend::TaskbarComposition && m_acrylicBackdrop.IsActive()) ||
+            ((targetBackend == ActiveBackdropBackend::TaskbarComposition && m_acrylicBackdrop.IsActive()) ||
              (targetBackend == ActiveBackdropBackend::MatteDComp && m_dcompDevice)))
         {
             return true;
@@ -662,9 +310,6 @@ namespace winrings
 
         if (matteOnly)
         {
-            if (m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
-                ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
-            m_wcaBackdropActive = false;
             if (EnsureDCompPipeline())
             {
                 m_activeBackend = ActiveBackdropBackend::MatteDComp;
@@ -673,61 +318,24 @@ namespace winrings
             return false;
         }
 
-        if (desired == SurfaceTexture::TaskbarGlass)
+        // SurfaceTexture::TaskbarGlass (HostBackdropBrush via Windows::UI::Composition)
+        ReleaseDCompPipeline();
+        if (m_acrylicBackdrop.Initialize(m_hwnd, m_swapChain.Get(), m_maskSwapChain.Get(),
+            m_swapWidthPx, m_swapHeightPx))
         {
-            if (m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
-                ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
-            m_wcaBackdropActive = false;
-            ReleaseDCompPipeline();
-
-            if (m_acrylicBackdrop.Initialize(m_hwnd, m_swapChain.Get(), m_maskSwapChain.Get(),
-                m_swapWidthPx, m_swapHeightPx))
-            {
-                AcrylicMaterialParams p = AcrylicParamsFromMaterial(ComputeRingMaterial(effectiveCfg, m_dpiScale));
-                p.blurSigma *= static_cast<float>((std::max)(1.0, m_dpiScale));
-                m_acrylicBackdrop.UpdateMaterial(p);
-                m_activeBackend = ActiveBackdropBackend::TaskbarComposition;
-                return true;
-            }
-            if (EnsureDCompPipeline())
-            {
-                m_activeBackend = ActiveBackdropBackend::MatteDComp;
-                return true;
-            }
-            return false;
-        }
-
-        // SurfaceTexture::A4SAcrylic
-        if (!EnsureDCompPipeline())
-            return false;
-        if (!m_wcaBackdropHwnd)
-            m_wcaBackdropActive = CreateWcaBackdropWindow();
-        else
-            m_wcaBackdropActive = true;
-
-        m_lastWcaState = -1;
-        m_lastWcaRegionHash = 0;
-        if (m_wcaBackdropActive && m_wcaBackdropHwnd)
-        {
-            if (m_isOpen)
-            {
-                RECT rc{};
-                if (GetWindowRect(m_hwnd, &rc))
-                {
-                    SetWindowPos(m_wcaBackdropHwnd, m_hwnd, rc.left, rc.top,
-                        rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                }
-                else
-                {
-                    ShowWindow(m_wcaBackdropHwnd, SW_SHOWNOACTIVATE);
-                    SetWindowPos(m_wcaBackdropHwnd, m_hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-            }
-            m_activeBackend = ActiveBackdropBackend::WcaDualHwnd;
+            AcrylicMaterialParams p = AcrylicParamsFromMaterial(ComputeRingMaterial(effectiveCfg, m_dpiScale));
+            p.blurSigma *= static_cast<float>((std::max)(1.0, m_dpiScale));
+            m_acrylicBackdrop.UpdateMaterial(p);
+            m_activeBackend = ActiveBackdropBackend::TaskbarComposition;
             return true;
         }
-        m_activeBackend = ActiveBackdropBackend::MatteDComp;
-        return true;
+        // Fallback to DComp matte if HostBackdrop is unavailable in this session
+        if (EnsureDCompPipeline())
+        {
+            m_activeBackend = ActiveBackdropBackend::MatteDComp;
+            return true;
+        }
+        return false;
     }
 
     bool RingOverlay::CreateGraphicsDevices()
@@ -793,6 +401,20 @@ namespace winrings
         }
 
         m_dwriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            11.5f, L"en-us", m_pipTitleFormat.ReleaseAndGetAddressOf());
+        if (m_pipTitleFormat)
+        {
+            m_pipTitleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            m_pipTitleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+            Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsis;
+            m_dwriteFactory->CreateEllipsisTrimmingSign(m_pipTitleFormat.Get(), ellipsis.GetAddressOf());
+            m_pipTitleFormat->SetTrimming(&trim, ellipsis.Get());
+            m_pipTitleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+
+        m_dwriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr,
             DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
             13.0f, L"en-us", m_searchFormat.ReleaseAndGetAddressOf());
         if (m_searchFormat)
@@ -815,7 +437,7 @@ namespace winrings
             m_glyphFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
-        if (!EnsureSwapChainSize(760, 760))
+        if (!EnsureSwapChainSize(static_cast<int>(kOverlayDip), static_cast<int>(kOverlayDip)))
             return false;
 
         EnsureNoiseBrush();
@@ -843,6 +465,7 @@ namespace winrings
         m_activeBackend = ActiveBackdropBackend::None;
         m_glyphFormat.Reset();
         m_searchFormat.Reset();
+        m_pipTitleFormat.Reset();
         m_smallFormat.Reset();
         m_titleFormat.Reset();
         m_dwriteFactory.Reset();
@@ -1014,8 +637,6 @@ namespace winrings
 
         EnsureSwapChainSize(physSize, physSize);
         SetWindowPos(m_hwnd, HWND_TOPMOST, leftPx, topPx, physSize, physSize, SWP_NOACTIVATE);
-        if (m_wcaBackdropHwnd)
-            SetWindowPos(m_wcaBackdropHwnd, m_hwnd, leftPx, topPx, physSize, physSize, SWP_NOACTIVATE);
     }
 
     void RingOverlay::SetOpenedForTrayPreview(bool trayPreview) noexcept
@@ -1024,65 +645,133 @@ namespace winrings
         UpdateOverlayHitRegion();
     }
 
+    void RingOverlay::LockOpen() noexcept
+    {
+        m_isLockedOpen = true;
+        UpdateOverlayHitRegion();
+    }
+
+    void RingOverlay::SyncOverlayClickThrough(const POINT* /*screenPt*/) noexcept
+    {
+        // On Windows 10/11, DirectComposition (WS_EX_NOREDIRECTIONBITMAP) windows rely on exact
+        // SetWindowRgn clipping (empty 0x0 HRGN when closed, tight hollow annulus + visible pills/cards
+        // when open) rather than toggling WS_EX_TRANSPARENT, which can remain stuck click-through.
+    }
+
     void RingOverlay::UpdateOverlayHitRegion() noexcept
     {
         if (!m_hwnd)
             return;
+
         if (!ShouldClipOverlayToActiveRegion(m_isOpen, IsDragOrReorderActive()))
         {
-            if (m_overlayRegionClipped)
+            // Closed: apply an empty 0x0 region + WS_EX_TRANSPARENT so m_hwnd can NEVER intercept a click
+            // on any Windows build, even if something accidentally unhid it.
+            if (!m_overlayRegionClipped || m_lastOverlayRegionHash != 1ULL)
             {
-                SetWindowRgn(m_hwnd, nullptr, TRUE);
-                m_overlayRegionClipped = false;
-                m_lastOverlayRegionHash = 0;
+                if (HRGN emptyRgn = CreateRectRgn(0, 0, 0, 0))
+                {
+                    if (SetWindowRgn(m_hwnd, emptyRgn, TRUE))
+                    {
+                        m_overlayRegionClipped = true;
+                        m_lastOverlayRegionHash = 1ULL;
+                    }
+                    else
+                    {
+                        DeleteObject(emptyRgn);
+                    }
+                }
             }
+            SyncOverlayClickThrough();
             return;
         }
 
         const RingGeometry geom = ActiveGeometry();
-        const double hitRadiusDip = ComputePreviewOverlayHitRadiusDip(geom.outerRadius, kCenterDip);
+        const double outerHitDip = ComputePreviewOverlayHitRadiusDip(geom.outerRadius, kCenterDip);
         const double scale = (std::max)(0.5, m_dpiScale);
+        const bool hasArcTrack = (m_expandedSlotIndex >= 0 || m_searchArcActive) &&
+            !m_submenuCards.empty() && m_submenuHasArcTrack && !m_submenuArcLayout.rects.empty();
 
         uint64_t h = 0x517CC1B727220A95ULL;
         h = HashMix(h, static_cast<uint64_t>(std::llround(scale * 100.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(hitRadiusDip * 4.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.left * 2.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.top * 2.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.width * 2.0)));
-        h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuBoundsDip.height * 2.0)));
-        for (const auto& cardRect : m_submenuCardRects)
+        h = HashMix(h, static_cast<uint64_t>(std::llround(outerHitDip * 4.0)));
+        h = HashMix(h, m_dragActive ? 1ULL : 0ULL);
+        h = HashMix(h, m_reorderActive ? 1ULL : 0ULL);
+        h = HashMix(h, m_orbitalOpen ? 1ULL : 0ULL);
+        if (m_orbitalOpen)
         {
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.left * 2.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.top * 2.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.width * 2.0)));
-            h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.height * 2.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_orbitalGeom.centerDip.x * 2.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_orbitalGeom.centerDip.y * 2.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_orbitalGeom.haloOuterRadiusDip * 2.0)));
         }
+        h = HashMix(h, m_lastHasCenterPill ? 1ULL : 0ULL);
+        if (m_lastHasCenterPill)
+        {
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.left * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.top * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.right * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastCenterPillRectDip.bottom * 2.0f)));
+        }
+        h = HashMix(h, m_lastHasSearchPill ? 1ULL : 0ULL);
+        if (m_lastHasSearchPill)
+        {
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.left * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.top * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.right * 2.0f)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_lastSearchPillRectDip.bottom * 2.0f)));
+        }
+        h = HashMix(h, hasArcTrack ? 1ULL : 0ULL);
+        if (hasArcTrack)
+        {
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.arcRadius * 4.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.startAngleRad * 1000.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.endAngleRad * 1000.0)));
+            h = HashMix(h, static_cast<uint64_t>(std::llround(m_submenuArcLayout.trackWidthDip * 4.0)));
+        }
+        else
+        {
+            for (const auto& cardRect : m_submenuCardRects)
+            {
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.left * 2.0)));
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.top * 2.0)));
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.width * 2.0)));
+                h = HashMix(h, static_cast<uint64_t>(std::llround(cardRect.height * 2.0)));
+            }
+        }
+        if (h == 0ULL || h == 1ULL)
+            h = 2ULL;
 
         if (m_overlayRegionClipped && h == m_lastOverlayRegionHash)
+        {
+            SyncOverlayClickThrough();
             return;
+        }
 
         const double cxPx = kCenterDip * scale;
         const double cyPx = kCenterDip * scale;
-        const double rPx = hitRadiusDip * scale;
+        const double activeOuterDip = m_reorderActive
+            ? (std::min)(kCenterDip, geom.outerRadius + 24.0 + geom.iconSize * 0.72 + 12.0)
+            : (m_dragActive ? (geom.outerRadius + 4.0) : outerHitDip);
+        const double outerPx = activeOuterDip * scale;
         HRGN combined = CreateEllipticRgn(
-            static_cast<int>(std::lround(cxPx - rPx)),
-            static_cast<int>(std::lround(cyPx - rPx)),
-            static_cast<int>(std::lround(cxPx + rPx)) + 1,
-            static_cast<int>(std::lround(cyPx + rPx)) + 1);
+            static_cast<int>(std::lround(cxPx - outerPx)),
+            static_cast<int>(std::lround(cyPx - outerPx)),
+            static_cast<int>(std::lround(cxPx + outerPx)) + 1,
+            static_cast<int>(std::lround(cyPx + outerPx)) + 1);
         if (!combined)
             return;
 
-        auto unionExpandedRect = [&](const RectD& rcDip) {
-            if (rcDip.width <= 1.0 || rcDip.height <= 1.0)
+        // Keep the interior hole clickable in m_hwnd's hit region so highlighted inner sector wedges
+        // click their slot (and the center deadzone dismisses / opens the control menu), while cutting
+        // away everything outside the ring perimeter.
+
+        auto unionTightRect = [&](double lDip, double tDip, double rDip, double bDip, double padDip) {
+            if (rDip <= lDip + 1.0 || bDip <= tDip + 1.0)
                 return;
-            const double lDip = (std::max)(0.0, rcDip.left - 24.0);
-            const double tDip = (std::max)(0.0, rcDip.top - 24.0);
-            const double rDip = (std::min)(kOverlayDip, rcDip.left + rcDip.width + 24.0);
-            const double bDip = (std::min)(kOverlayDip, rcDip.top + rcDip.height + 24.0);
-            const int l = static_cast<int>(std::lround(lDip * scale));
-            const int t = static_cast<int>(std::lround(tDip * scale));
-            const int r = static_cast<int>(std::lround(rDip * scale)) + 1;
-            const int b = static_cast<int>(std::lround(bDip * scale)) + 1;
+            const int l = static_cast<int>(std::lround((std::max)(0.0, lDip - padDip) * scale));
+            const int t = static_cast<int>(std::lround((std::max)(0.0, tDip - padDip) * scale));
+            const int r = static_cast<int>(std::lround((std::min)(kOverlayDip, rDip + padDip) * scale)) + 1;
+            const int b = static_cast<int>(std::lround((std::min)(kOverlayDip, bDip + padDip) * scale)) + 1;
             if (r > l && b > t)
             {
                 if (HRGN rr = CreateRectRgn(l, t, r, b))
@@ -1093,9 +782,107 @@ namespace winrings
             }
         };
 
-        unionExpandedRect(m_submenuBoundsDip);
-        for (const auto& cardRect : m_submenuCardRects)
-            unionExpandedRect(cardRect);
+        if (m_lastHasCenterPill)
+            unionTightRect(m_lastCenterPillRectDip.left, m_lastCenterPillRectDip.top,
+                m_lastCenterPillRectDip.right, m_lastCenterPillRectDip.bottom, 1.5);
+        if (m_lastHasSearchPill)
+            unionTightRect(m_lastSearchPillRectDip.left, m_lastSearchPillRectDip.top,
+                m_lastSearchPillRectDip.right, m_lastSearchPillRectDip.bottom, 1.5);
+
+        if (hasArcTrack && m_submenuArcLayout.trackWidthDip > 2.0)
+        {
+            const double arcR = m_submenuArcLayout.arcRadius * scale;
+            const double halfW = (m_submenuArcLayout.trackWidthDip * 0.5 + 2.0) * scale;
+            const double a0 = m_submenuArcLayout.startAngleRad;
+            const double a1 = m_submenuArcLayout.endAngleRad;
+            if (std::abs(a1 - a0) < 0.01)
+            {
+                const double ex = cxPx + arcR * std::cos(a0);
+                const double ey = cyPx + arcR * std::sin(a0);
+                if (HRGN cap = CreateEllipticRgn(
+                    static_cast<int>(std::lround(ex - halfW)),
+                    static_cast<int>(std::lround(ey - halfW)),
+                    static_cast<int>(std::lround(ex + halfW)) + 1,
+                    static_cast<int>(std::lround(ey + halfW)) + 1))
+                {
+                    CombineRgn(combined, combined, cap, RGN_OR);
+                    DeleteObject(cap);
+                }
+            }
+            else
+            {
+                constexpr int kArcSteps = 72;
+                constexpr int kCapSteps = 24;
+                std::vector<POINT> pts;
+                pts.reserve(static_cast<size_t>((kArcSteps + 1) * 2 + (kCapSteps + 1) * 2));
+                const double rOut = arcR + halfW;
+                const double rIn = (std::max)(1.0, arcR - halfW);
+                const double dir = (a1 >= a0) ? 1.0 : -1.0;
+
+                for (int i = 0; i <= kArcSteps; ++i)
+                {
+                    const double ang = a0 + (a1 - a0) * (static_cast<double>(i) / kArcSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(cxPx + rOut * std::cos(ang))),
+                        static_cast<LONG>(std::lround(cyPx + rOut * std::sin(ang)))
+                    });
+                }
+                const double c1x = cxPx + arcR * std::cos(a1);
+                const double c1y = cyPx + arcR * std::sin(a1);
+                for (int i = 1; i < kCapSteps; ++i)
+                {
+                    const double ang = a1 + dir * kPi * (static_cast<double>(i) / kCapSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(c1x + halfW * std::cos(ang))),
+                        static_cast<LONG>(std::lround(c1y + halfW * std::sin(ang)))
+                    });
+                }
+                for (int i = kArcSteps; i >= 0; --i)
+                {
+                    const double ang = a0 + (a1 - a0) * (static_cast<double>(i) / kArcSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(cxPx + rIn * std::cos(ang))),
+                        static_cast<LONG>(std::lround(cyPx + rIn * std::sin(ang)))
+                    });
+                }
+                const double c0x = cxPx + arcR * std::cos(a0);
+                const double c0y = cyPx + arcR * std::sin(a0);
+                for (int i = 1; i < kCapSteps; ++i)
+                {
+                    const double ang = a0 + dir * kPi + dir * kPi * (static_cast<double>(i) / kCapSteps);
+                    pts.push_back(POINT{
+                        static_cast<LONG>(std::lround(c0x + halfW * std::cos(ang))),
+                        static_cast<LONG>(std::lround(c0y + halfW * std::sin(ang)))
+                    });
+                }
+                if (HRGN arcRgn = CreatePolygonRgn(pts.data(), static_cast<int>(pts.size()), WINDING))
+                {
+                    CombineRgn(combined, combined, arcRgn, RGN_OR);
+                    DeleteObject(arcRgn);
+                }
+            }
+        }
+        else
+        {
+            for (const auto& cardRect : m_submenuCardRects)
+                unionTightRect(cardRect.left, cardRect.top, cardRect.Right(), cardRect.Bottom(), 3.0);
+        }
+
+        if (m_orbitalOpen)
+        {
+            const double oCxPx = m_orbitalGeom.centerDip.x * scale;
+            const double oCyPx = m_orbitalGeom.centerDip.y * scale;
+            const double oRPx = (m_orbitalGeom.haloOuterRadiusDip + kOrbitalHoverOuterPadDip) * scale;
+            if (HRGN orbRgn = CreateEllipticRgn(
+                static_cast<int>(std::lround(oCxPx - oRPx)),
+                static_cast<int>(std::lround(oCyPx - oRPx)),
+                static_cast<int>(std::lround(oCxPx + oRPx)) + 1,
+                static_cast<int>(std::lround(oCyPx + oRPx)) + 1))
+            {
+                CombineRgn(combined, combined, orbRgn, RGN_OR);
+                DeleteObject(orbRgn);
+            }
+        }
 
         if (SetWindowRgn(m_hwnd, combined, TRUE))
         {
@@ -1106,6 +893,7 @@ namespace winrings
         {
             DeleteObject(combined);
         }
+        SyncOverlayClickThrough();
     }
 
     void RingOverlay::RepositionTo(int physicalX, int physicalY)
@@ -1113,15 +901,17 @@ namespace winrings
         if (!m_isOpen || !m_hwnd)
             return;
         const double prevDpi = m_dpiScale;
+        const PointD prevCenter = m_centerScreenPhysical;
         UpdateDpiAndPosition(physicalX, physicalY);
+        const bool moved =
+            std::abs(m_centerScreenPhysical.x - prevCenter.x) > 0.5 ||
+            std::abs(m_centerScreenPhysical.y - prevCenter.y) > 0.5;
+        if (moved)
+            SyncOverlayClickThrough();
         if (std::abs(m_dpiScale - prevDpi) > 0.01)
         {
             UpdateOverlayHitRegion();
             Render();
-        }
-        else if (m_wcaBackdropHwnd && m_wcaBackdropActive && !m_config.disableRingBlur)
-        {
-            SetWindowPos(m_wcaBackdropHwnd, m_hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 
@@ -1130,25 +920,34 @@ namespace winrings
         if (!m_isOpen || !m_hwnd)
             return false;
         const RingGeometry geom = ActiveGeometry();
-        const double dx = (screenPt.x - m_centerScreenPhysical.x) / m_dpiScale;
-        const double dy = (screenPt.y - m_centerScreenPhysical.y) / m_dpiScale;
-        const double dist = std::hypot(dx, dy);
-        if (dist <= geom.outerRadius + 16.0)
+        const double scale = (std::max)(0.5, m_dpiScale);
+        const double dx = (screenPt.x - m_centerScreenPhysical.x) / scale;
+        const double dy = (screenPt.y - m_centerScreenPhysical.y) / scale;
+        if (m_orbitalOpen && IsPointInOrbitalMenuBounds(PointD{ kCenterDip + dx, kCenterDip + dy }, m_orbitalGeom))
             return true;
-        if (!m_submenuCardRects.empty())
-        {
-            const PointD local{ kCenterDip + dx, kCenterDip + dy };
-            for (const auto& cardRect : m_submenuCardRects)
-            {
-                const RectD expanded{
-                    cardRect.left - 18.0, cardRect.top - 18.0,
-                    cardRect.width + 36.0, cardRect.height + 36.0
-                };
-                if (expanded.Contains(local))
-                    return true;
-            }
-        }
-        return false;
+        const RectD centerPill{
+            m_lastCenterPillRectDip.left,
+            m_lastCenterPillRectDip.top,
+            m_lastCenterPillRectDip.right - m_lastCenterPillRectDip.left,
+            m_lastCenterPillRectDip.bottom - m_lastCenterPillRectDip.top
+        };
+        const RectD searchPill{
+            m_lastSearchPillRectDip.left,
+            m_lastSearchPillRectDip.top,
+            m_lastSearchPillRectDip.right - m_lastSearchPillRectDip.left,
+            m_lastSearchPillRectDip.bottom - m_lastSearchPillRectDip.top
+        };
+        const bool hasArcTrack = (m_expandedSlotIndex >= 0 || m_searchArcActive) &&
+            !m_submenuCards.empty() && m_submenuHasArcTrack && !m_submenuArcLayout.rects.empty();
+        return IsPointStrictlyOnRingSurface(
+            dx, dy, kCenterDip, kCenterDip,
+            geom.outerRadius, geom.holeRadius,
+            m_dragActive,
+            m_lastHasCenterPill, centerPill,
+            m_lastHasSearchPill, searchPill,
+            hasArcTrack, m_submenuArcLayout,
+            m_submenuCardRects,
+            (std::max)(6.0, m_config.deadzoneDip));
     }
 
     void RingOverlay::EnsureNoiseBrush()
@@ -1214,6 +1013,7 @@ namespace winrings
         m_contextMenuOpen = false;
         m_pendingContextMenu = false;
         m_modalDialogOpen = false;
+        CloseOrbitalMenu(true);
         m_dragActive = false;
         m_dragOverCenter = false;
         m_pressKind = PressKind::None;
@@ -1251,22 +1051,12 @@ namespace winrings
 
         const bool prevFgElevated = IsWindowElevated(GetForegroundWindow());
 
+        m_lastHasCenterPill = false;
+        m_lastHasSearchPill = false;
+
         Render();
         UpdateOverlayHitRegion();
-        const bool showWca = (m_wcaBackdropHwnd && m_wcaBackdropActive &&
-            !m_config.disableRingBlur && m_activeBackend == ActiveBackdropBackend::WcaDualHwnd);
-        if (showWca)
-        {
-            ShowWindow(m_wcaBackdropHwnd, SW_SHOWNOACTIVATE);
-            UpdateWindow(m_wcaBackdropHwnd);
-        }
-        else if (m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
-        {
-            ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
-        }
         ShowWindow(m_hwnd, SW_SHOWNOACTIVATE);
-        if (showWca)
-            SetWindowPos(m_wcaBackdropHwnd, m_hwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         if (prevFgElevated && !m_openedForTrayPreview)
             SetForegroundWindow(m_hwnd);
     }
@@ -1275,6 +1065,11 @@ namespace winrings
     {
         if (!m_isOpen)
             return;
+        if (m_orbitalOpen)
+        {
+            CloseOrbitalMenu(false);
+            return;
+        }
         if (!m_filterQuery.empty())
         {
             m_filterQuery.clear();
@@ -1291,6 +1086,7 @@ namespace winrings
         m_isOpen = false;
         m_isLockedOpen = false;
         m_openedForTrayPreview = false;
+        CloseOrbitalMenu(true);
         UpdateOverlayHitRegion();
         m_contextMenuOpen = false;
         m_pendingContextMenu = false;
@@ -1320,9 +1116,9 @@ namespace winrings
             KillTimer(m_hwnd, kAnimTimerId);
             m_animTimerRunning = false;
         }
+        m_lastHasCenterPill = false;
+        m_lastHasSearchPill = false;
         ClearSubmenu();
-        if (m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
-            ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
         if (m_hwnd && IsWindow(m_hwnd))
             ShowWindow(m_hwnd, SW_HIDE);
         if (m_callbacks.onOverlayClosed)
@@ -1338,11 +1134,14 @@ namespace winrings
     {
         m_thumbPool.HideAll();
         m_submenuCards.clear();
+        m_submenuBaseCardRects.clear();
         m_submenuCardRects.clear();
         m_searchResultSlots.clear();
         m_expandedSlotIndex = -1;
+        m_folderScrollOffset = 0;
         m_selectedSubIndex = -1;
         m_hoveredCloseSubIndex = -1;
+        m_pressOnCloseButton = false;
         m_searchArcActive = false;
         m_submenuHasArcTrack = false;
         m_submenuArcLayout = {};
@@ -1352,39 +1151,32 @@ namespace winrings
             UpdateOverlayHitRegion();
     }
 
-    D2D1_RECT_F RingOverlay::GetSubmenuCloseRectDip(const D2D1_RECT_F& cardRectDip, WindowViewMode mode) const noexcept
+    RectD RingOverlay::ComputeWorkAreaLocalDip() const noexcept
     {
-        constexpr float sz = 16.0f;
-        if (mode == WindowViewMode::TitleColumn)
-        {
-            const float cy = (cardRectDip.top + cardRectDip.bottom) * 0.5f;
-            return D2D1::RectF(cardRectDip.right - 22.0f, cy - sz * 0.5f, cardRectDip.right - 6.0f, cy + sz * 0.5f);
-        }
-        return D2D1::RectF(cardRectDip.right - 20.0f, cardRectDip.bottom - 18.0f, cardRectDip.right - 4.0f, cardRectDip.bottom - 2.0f);
-    }
+        const double scale = (std::max)(0.5, m_dpiScale);
+        POINT centerPt{
+            static_cast<LONG>(std::llround(m_centerScreenPhysical.x)),
+            static_cast<LONG>(std::llround(m_centerScreenPhysical.y))
+        };
+        HMONITOR mon = MonitorFromPoint(centerPt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        if (!GetMonitorInfoW(mon, &mi))
+            return RectD{ 0.0, 0.0, kOverlayDip, kOverlayDip };
 
-    int RingOverlay::HitTestSubmenuCloseButton(PointD localDip) const noexcept
-    {
-        if (m_submenuCards.empty())
-            return -1;
-        for (size_t i = 0; i < m_submenuCards.size(); ++i)
-        {
-            const auto& card = m_submenuCards[i];
-            if (!card.window)
-                continue;
-            const float cx = static_cast<float>(card.boundsDip.left + card.boundsDip.width * 0.5);
-            const float cy = static_cast<float>(card.boundsDip.top + card.boundsDip.height * 0.5);
-            const float hw = static_cast<float>(card.boundsDip.width * 0.5 * card.currentScale);
-            const float hh = static_cast<float>(card.boundsDip.height * 0.5 * card.currentScale);
-            const D2D1_RECT_F cardRectDip = D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh);
-            const D2D1_RECT_F btn = GetSubmenuCloseRectDip(cardRectDip, m_config.windowViewMode);
-            if (localDip.x >= btn.left - 2.0 && localDip.x <= btn.right + 2.0 &&
-                localDip.y >= btn.top - 2.0 && localDip.y <= btn.bottom + 2.0)
-            {
-                return static_cast<int>(i);
-            }
-        }
-        return -1;
+        RECT winRc{};
+        const double winLeftPx = (m_hwnd && GetWindowRect(m_hwnd, &winRc))
+            ? static_cast<double>(winRc.left)
+            : (m_centerScreenPhysical.x - kCenterDip * scale);
+        const double winTopPx = (m_hwnd && winRc.right > winRc.left)
+            ? static_cast<double>(winRc.top)
+            : (m_centerScreenPhysical.y - kCenterDip * scale);
+
+        return RectD{
+            (static_cast<double>(mi.rcWork.left) - winLeftPx) / scale,
+            (static_cast<double>(mi.rcWork.top) - winTopPx) / scale,
+            static_cast<double>(mi.rcWork.right - mi.rcWork.left) / scale,
+            static_cast<double>(mi.rcWork.bottom - mi.rcWork.top) / scale
+        };
     }
 
     void RingOverlay::OpenSubmenuForSlot(int slotIndex, PointD originDip)
@@ -1420,35 +1212,44 @@ namespace winrings
             else
             {
                 m_submenuIsTitleColumn = false;
-                m_submenuCardRects = ComputeWindowOuterArcRects(
-                    kCenterDip, kCenterDip, baseAngle,
-                    geom.ringRadius, geom.iconSize, m_config.thumbnailScale, count);
+                const RectD workLocalDip = ComputeWorkAreaLocalDip();
+                m_submenuCardRects = ComputePipPreviewCardRects(
+                    kCenterDip, kCenterDip, kOverlayDip, baseAngle,
+                    geom.outerRadius, m_config.thumbnailScale, count, workLocalDip);
             }
 
             m_submenuCards.reserve(m_submenuCardRects.size());
             for (size_t i = 0; i < m_submenuCardRects.size(); ++i)
             {
                 m_submenuCards.push_back(SubmenuCard{
-                    m_submenuCardRects[i], &slot.windows[i], nullptr, 1.0, 1.0
+                    m_submenuCardRects[i], &slot.windows[i], nullptr, 1.0, 1.0, false
                 });
             }
         }
         else if (!slot.subItems.empty())
         {
-            const int count = (std::min)(static_cast<int>(slot.subItems.size()), 12);
+            RingSlot& mutableSlot = m_visibleSlots[static_cast<size_t>(slotIndex)];
             const bool isFolderArc = (slot.kind == SlotKind::Folder);
+            const int visibleCount = isFolderArc
+                ? (std::min)(static_cast<int>(mutableSlot.subItems.size()), 6)
+                : (std::min)(static_cast<int>(mutableSlot.subItems.size()), 12);
+            m_folderScrollOffset = 0;
             m_submenuIsTitleColumn = false;
             m_submenuHasArcTrack = true;
             m_submenuArcLayout = ComputeIconArcLayout(
                 kCenterDip, kCenterDip, baseAngle, geom.outerRadius,
-                count, 40.0, 12.0, 4.01426, isFolderArc);
-            m_submenuCardRects = m_submenuArcLayout.rects;
+                visibleCount, geom.iconSize, 12.0, 4.01426, false, isFolderArc);
+            m_submenuBaseCardRects = m_submenuArcLayout.rects;
+            m_submenuCardRects = m_submenuBaseCardRects;
 
             m_submenuCards.reserve(m_submenuCardRects.size());
             for (size_t i = 0; i < m_submenuCardRects.size(); ++i)
             {
+                RingSlot& sub = mutableSlot.subItems[static_cast<size_t>(m_folderScrollOffset) + i];
+                if (!sub.iconBitmap && m_tracker && !sub.pathOrUrl.empty())
+                    sub.iconBitmap = m_tracker->GetShellIconBitmap(sub.pathOrUrl);
                 m_submenuCards.push_back(SubmenuCard{
-                    m_submenuCardRects[i], nullptr, &slot.subItems[i], 1.0, 1.0
+                    m_submenuCardRects[i], nullptr, &sub, 1.0, 1.0, false
                 });
             }
         }
@@ -1459,53 +1260,163 @@ namespace winrings
             return;
         }
 
-        m_submenuBoundsDip = ComputeUnionBounds(m_submenuCardRects);
+        m_submenuBaseCardRects = m_submenuCardRects;
+        RefreshActiveSubmenuCardRects();
         SyncDwmThumbnails();
         UpdateOverlayHitRegion();
+    }
+
+    void RingOverlay::RefreshActiveSubmenuCardRects()
+    {
+        if (m_submenuBaseCardRects.empty())
+            return;
+        if (!m_submenuHasArcTrack && !m_submenuIsTitleColumn &&
+            !m_submenuCards.empty() && m_submenuCards[0].window != nullptr)
+        {
+            std::vector<double> scales;
+            scales.reserve(m_submenuCards.size());
+            for (const auto& c : m_submenuCards)
+                scales.push_back(c.currentScale);
+            const RingGeometry geom = ActiveGeometry();
+            const RectD workLocalDip = ComputeWorkAreaLocalDip();
+            m_submenuCardRects = ComputeExpandedPipCardRects(
+                m_submenuBaseCardRects, scales, m_selectedSubIndex,
+                kCenterDip, kCenterDip, kOverlayDip, geom.outerRadius, workLocalDip);
+        }
+        else
+        {
+            m_submenuCardRects = m_submenuBaseCardRects;
+        }
+        m_submenuBoundsDip = ComputeUnionBounds(m_submenuCardRects);
     }
 
     void RingOverlay::SyncDwmThumbnails()
     {
         if (!m_isOpen || m_expandedSlotIndex < 0 ||
-            m_config.windowViewMode != WindowViewMode::OuterArc)
+            m_config.windowViewMode != WindowViewMode::OuterArc ||
+            m_submenuIsTitleColumn || m_submenuHasArcTrack)
         {
             m_thumbPool.HideAll();
+            for (auto& card : m_submenuCards)
+                card.hasLiveThumb = false;
             return;
         }
 
         const ThemeColors tc = BuildThemeColors();
-        const int overlayLeftPx = static_cast<int>(std::llround(m_centerScreenPhysical.x - kCenterDip * m_dpiScale));
-        const int overlayTopPx = static_cast<int>(std::llround(m_centerScreenPhysical.y - kCenterDip * m_dpiScale));
+        const COLORREF thumbBackdrop = tc.isLightText ? RGB(22, 22, 26) : RGB(234, 236, 240);
+        const double scale = (std::max)(0.5, m_dpiScale);
 
-        for (size_t i = 0; i < DwmThumbPool::kPoolSize; ++i)
-        {
-            if (i >= m_submenuCards.size() || !m_submenuCards[i].window || m_submenuCards[i].window->isMinimized)
+        RECT winRc{};
+        const int overlayLeftPx = (m_hwnd && GetWindowRect(m_hwnd, &winRc))
+            ? winRc.left
+            : static_cast<int>(std::llround(m_centerScreenPhysical.x - kCenterDip * scale));
+        const int overlayTopPx = (m_hwnd && winRc.right > winRc.left)
+            ? winRc.top
+            : static_cast<int>(std::llround(m_centerScreenPhysical.y - kCenterDip * scale));
+
+        auto syncOne = [&](size_t i, bool bringToTop) {
+            if (i >= m_submenuCards.size() || !m_submenuCards[i].window)
             {
                 m_thumbPool.HideCard(i);
-                continue;
+                return;
             }
-            const auto& card = m_submenuCards[i];
-            const bool selected = (static_cast<int>(i) == m_selectedSubIndex);
-            const double scale = card.currentScale;
-            const double cx = card.boundsDip.left + card.boundsDip.width * 0.5;
-            const double cy = card.boundsDip.top + card.boundsDip.height * 0.5;
-            const double wDip = (card.boundsDip.width - 12.0) * scale;
-            const double hDip = (card.boundsDip.height - 24.0) * scale;
-            const double leftDip = cx - wDip * 0.5;
-            const double topDip = cy - (card.boundsDip.height * 0.5 - 6.0) * scale;
+            auto& card = m_submenuCards[i];
+            const RectD scaledCard = (i < m_submenuCardRects.size()) ? m_submenuCardRects[i] : card.boundsDip;
 
-            const int pxLeft = overlayLeftPx + static_cast<int>(std::llround(leftDip * m_dpiScale));
-            const int pxTop = overlayTopPx + static_cast<int>(std::llround(topDip * m_dpiScale));
-            const int pxW = static_cast<int>(std::llround(wDip * m_dpiScale));
-            const int pxH = static_cast<int>(std::llround(hDip * m_dpiScale));
+            // Place the live DWM thumbnail strictly inside the inset preview viewport
+            // below the header bar so it NEVER covers the title, app icon, or top-right X button.
+            const PipCardAnatomy anatomy = ComputePipCardAnatomy(scaledCard, false);
+            const int pxLeft = overlayLeftPx + static_cast<int>(std::llround(anatomy.thumbViewportRect.left * scale));
+            const int pxTop = overlayTopPx + static_cast<int>(std::llround(anatomy.thumbViewportRect.top * scale));
+            const int pxW = (std::max)(1, static_cast<int>(std::llround(anatomy.thumbViewportRect.width * scale)));
+            const int pxH = (std::max)(1, static_cast<int>(std::llround(anatomy.thumbViewportRect.height * scale)));
+            const BYTE alpha = card.window->isMinimized ? static_cast<BYTE>(210) : static_cast<BYTE>(255);
 
-            m_thumbPool.ShowCard(i, card.window->hwnd, pxLeft, pxTop, pxW, pxH,
-                selected ? tc.accentColorRef : tc.borderColorRef, 248);
+            card.hasLiveThumb = m_thumbPool.ShowCard(
+                i, card.window->hwnd, pxLeft, pxTop, pxW, pxH, thumbBackdrop, alpha, bringToTop);
+        };
+
+        // Sync non-hovered thumbnails first, then bring the hovered enlarged thumbnail to the front.
+        for (size_t i = 0; i < DwmThumbPool::kPoolSize; ++i)
+        {
+            if (static_cast<int>(i) == m_selectedSubIndex)
+                continue;
+            syncOne(i, false);
         }
+        if (m_selectedSubIndex >= 0 && static_cast<size_t>(m_selectedSubIndex) < DwmThumbPool::kPoolSize)
+            syncOne(static_cast<size_t>(m_selectedSubIndex), true);
+    }
+
+    void RingOverlay::CloseSubmenuWindowAt(int subIndex)
+    {
+        if (m_expandedSlotIndex < 0 || m_expandedSlotIndex >= static_cast<int>(m_visibleSlots.size()) ||
+            subIndex < 0 || subIndex >= static_cast<int>(m_submenuCards.size()))
+        {
+            return;
+        }
+        const WindowEntry* win = m_submenuCards[static_cast<size_t>(subIndex)].window;
+        if (!win || !win->hwnd)
+            return;
+
+        const HWND targetHwnd = win->hwnd;
+        if (IsWindow(targetHwnd))
+            PostMessageW(targetHwnd, WM_CLOSE, 0, 0);
+
+        const int slotIdx = m_expandedSlotIndex;
+        const std::wstring slotId = m_visibleSlots[static_cast<size_t>(slotIdx)].id;
+        auto removeHwndFromSlot = [&](RingSlot& s) {
+            s.windows.erase(
+                std::remove_if(s.windows.begin(), s.windows.end(),
+                    [targetHwnd](const WindowEntry& w) { return w.hwnd == targetHwnd; }),
+                s.windows.end());
+            if (s.windows.empty())
+                s.isFrontmost = false;
+        };
+
+        removeHwndFromSlot(m_visibleSlots[static_cast<size_t>(slotIdx)]);
+        for (auto& s : m_allSlots)
+        {
+            if (s.id == slotId)
+                removeHwndFromSlot(s);
+        }
+
+        const PointD savedOrigin = m_corridorOriginDip;
+        ClearSubmenu();
+
+        if (slotIdx < static_cast<int>(m_visibleSlots.size()))
+        {
+            const RingSlot& updated = m_visibleSlots[static_cast<size_t>(slotIdx)];
+            if (updated.ShowsWindowPreview(m_config.fanOutSingleWindow))
+            {
+                OpenSubmenuForSlot(slotIdx, savedOrigin);
+                Render();
+                return;
+            }
+            if (!updated.isPinned && updated.windows.empty())
+            {
+                m_visibleSlots.erase(m_visibleSlots.begin() + slotIdx);
+                if (slotIdx < static_cast<int>(m_slotScales.size()))
+                    m_slotScales.erase(m_slotScales.begin() + slotIdx);
+                if (slotIdx < static_cast<int>(m_slotSearchMatched.size()))
+                    m_slotSearchMatched.erase(m_slotSearchMatched.begin() + slotIdx);
+                m_allSlots.erase(
+                    std::remove_if(m_allSlots.begin(), m_allSlots.end(),
+                        [&slotId](const RingSlot& s) { return !s.isPinned && s.id == slotId && s.windows.empty(); }),
+                    m_allSlots.end());
+                m_selectedIndex = -1;
+            }
+        }
+        UpdateOverlayHitRegion();
+        Render();
     }
 
     int RingOverlay::HitTestSubmenu(PointD localDip) const noexcept
     {
+        if (m_selectedSubIndex >= 0 && static_cast<size_t>(m_selectedSubIndex) < m_submenuCardRects.size())
+        {
+            if (m_submenuCardRects[static_cast<size_t>(m_selectedSubIndex)].Contains(localDip))
+                return m_selectedSubIndex;
+        }
         return HitTestRects(localDip, m_submenuCardRects);
     }
 
@@ -1519,12 +1430,25 @@ namespace winrings
 
         m_hasLastPointer = true;
         m_lastPointerPhysical = POINT{ physicalX, physicalY };
+        SyncOverlayClickThrough(&m_lastPointerPhysical);
 
         const double dx = (physicalX - m_centerScreenPhysical.x) / m_dpiScale;
         const double dy = (physicalY - m_centerScreenPhysical.y) / m_dpiScale;
         const PointD localPt{ kCenterDip + dx, kCenterDip + dy };
         const PointD centerPt{ kCenterDip, kCenterDip };
         const int slotCount = static_cast<int>(m_visibleSlots.size());
+
+        if (m_orbitalOpen)
+        {
+            const int hitOrb = HitTestOrbitalMenu(localPt, m_orbitalGeom, static_cast<int>(m_orbitalItems.size()));
+            const int nextHover = (hitOrb >= 0) ? hitOrb : -1;
+            if (nextHover != m_orbitalHoveredIndex)
+            {
+                m_orbitalHoveredIndex = nextHover;
+                Render();
+            }
+            return;
+        }
 
         if (m_searchMouseLocked)
         {
@@ -1550,9 +1474,23 @@ namespace winrings
             m_submenuIsTitleColumn,
             outerReach);
 
-        const int earlyCloseHit = (m_expandedSlotIndex >= 0 && !m_searchArcActive && m_filterQuery.empty())
-            ? HitTestSubmenuCloseButton(localPt)
-            : -1;
+        int earlyCloseHit = -1;
+        if (m_expandedSlotIndex >= 0 && !m_searchArcActive && m_filterQuery.empty())
+        {
+            for (size_t i = 0; i < m_submenuCards.size(); ++i)
+            {
+                if (!m_submenuCards[i].window)
+                    continue;
+                const RectD scaled = (i < m_submenuCardRects.size())
+                    ? m_submenuCardRects[i]
+                    : m_submenuCards[i].boundsDip;
+                if (HitTestPipCloseButton(localPt, scaled, m_submenuIsTitleColumn))
+                {
+                    earlyCloseHit = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
         if (earlyCloseHit >= 0)
         {
             next.selectedSlot = m_expandedSlotIndex;
@@ -1672,12 +1610,20 @@ namespace winrings
             if (next.selectedSubIndex != m_selectedSubIndex)
             {
                 m_selectedSubIndex = next.selectedSubIndex;
+                const double pipHoverTarget = ResolveTargetPipHoverScale(
+                    m_config.pipHoverZoomEnabled && !m_submenuIsTitleColumn,
+                    m_config.pipHoverZoomScale);
                 for (size_t i = 0; i < m_submenuCards.size(); ++i)
-                    m_submenuCards[i].targetScale = (static_cast<int>(i) == m_selectedSubIndex) ? 1.12 : 1.0;
+                {
+                    const double hoverScale = m_submenuCards[i].window ? pipHoverTarget : 1.12;
+                    m_submenuCards[i].targetScale = (static_cast<int>(i) == m_selectedSubIndex) ? hoverScale : 1.0;
+                }
                 if (!allowHoverAnim)
                 {
                     for (auto& card : m_submenuCards)
                         card.currentScale = card.targetScale;
+                    RefreshActiveSubmenuCardRects();
+                    UpdateOverlayHitRegion();
                 }
                 else
                 {
@@ -1686,13 +1632,25 @@ namespace winrings
                 needsThumbSync = true;
                 needsRender = true;
             }
+        }
 
-            const int nextCloseIdx = HitTestSubmenuCloseButton(localPt);
-            if (nextCloseIdx != m_hoveredCloseSubIndex)
+        int nextCloseHover = -1;
+        if (m_selectedSubIndex >= 0 && m_selectedSubIndex < static_cast<int>(m_submenuCards.size()))
+        {
+            const auto& card = m_submenuCards[static_cast<size_t>(m_selectedSubIndex)];
+            if (card.window)
             {
-                m_hoveredCloseSubIndex = nextCloseIdx;
-                needsRender = true;
+                const RectD scaled = (static_cast<size_t>(m_selectedSubIndex) < m_submenuCardRects.size())
+                    ? m_submenuCardRects[static_cast<size_t>(m_selectedSubIndex)]
+                    : card.boundsDip;
+                if (HitTestPipCloseButton(localPt, scaled, m_submenuIsTitleColumn))
+                    nextCloseHover = m_selectedSubIndex;
             }
+        }
+        if (nextCloseHover != m_hoveredCloseSubIndex)
+        {
+            m_hoveredCloseSubIndex = nextCloseHover;
+            needsRender = true;
         }
 
         if (needsThumbSync)
@@ -1738,10 +1696,41 @@ namespace winrings
 
         if (m_expandedSlotIndex >= 0 && !m_submenuCards.empty())
         {
+            if (m_expandedSlotIndex < slotCount && m_submenuHasArcTrack && !m_searchArcActive)
+            {
+                RingSlot& slot = m_visibleSlots[static_cast<size_t>(m_expandedSlotIndex)];
+                const int visibleCount = static_cast<int>(m_submenuCards.size());
+                if (slot.kind == SlotKind::Folder && static_cast<int>(slot.subItems.size()) > visibleCount)
+                {
+                    const int nextOffset = StepScrollWindowOffset(
+                        m_folderScrollOffset, static_cast<int>(slot.subItems.size()), visibleCount, wheelDelta);
+                    if (nextOffset != m_folderScrollOffset)
+                    {
+                        m_folderScrollOffset = nextOffset;
+                        for (int j = 0; j < visibleCount; ++j)
+                        {
+                            RingSlot& sub = slot.subItems[static_cast<size_t>(m_folderScrollOffset + j)];
+                            if (!sub.iconBitmap && m_tracker && !sub.pathOrUrl.empty())
+                                sub.iconBitmap = m_tracker->GetShellIconBitmap(sub.pathOrUrl);
+                            m_submenuCards[static_cast<size_t>(j)].subSlot = &sub;
+                        }
+                        Render();
+                    }
+                    return;
+                }
+            }
             m_selectedSubIndex = StepIndex(m_selectedSubIndex, static_cast<int>(m_submenuCards.size()), wheelDelta);
+            const double pipHoverTarget = ResolveTargetPipHoverScale(
+                m_config.pipHoverZoomEnabled && !m_submenuIsTitleColumn,
+                m_config.pipHoverZoomScale);
             for (size_t i = 0; i < m_submenuCards.size(); ++i)
+            {
+                const double hoverScale = m_submenuCards[i].window ? pipHoverTarget : 1.12;
                 m_submenuCards[i].currentScale = m_submenuCards[i].targetScale =
-                    (static_cast<int>(i) == m_selectedSubIndex) ? 1.12 : 1.0;
+                    (static_cast<int>(i) == m_selectedSubIndex) ? hoverScale : 1.0;
+            }
+            RefreshActiveSubmenuCardRects();
+            UpdateOverlayHitRegion();
             SyncDwmThumbnails();
             Render();
             return;
@@ -1757,7 +1746,13 @@ namespace winrings
                 if (!m_submenuCards.empty())
                 {
                     m_selectedSubIndex = 0;
-                    m_submenuCards[0].currentScale = m_submenuCards[0].targetScale = 1.12;
+                    const double pipHoverTarget = ResolveTargetPipHoverScale(
+                        m_config.pipHoverZoomEnabled && !m_submenuIsTitleColumn,
+                        m_config.pipHoverZoomScale);
+                    m_submenuCards[0].currentScale = m_submenuCards[0].targetScale =
+                        m_submenuCards[0].window ? pipHoverTarget : 1.12;
+                    RefreshActiveSubmenuCardRects();
+                    UpdateOverlayHitRegion();
                     SyncDwmThumbnails();
                 }
                 Render();
@@ -1833,6 +1828,17 @@ namespace winrings
     {
         if (win && win->hwnd && m_tracker)
         {
+            const bool isMinimized = IsIconic(win->hwnd) != FALSE;
+            const bool isVisible = IsWindowVisible(win->hwnd) != FALSE;
+            const bool onTopLayer = (m_config.clickActiveAppToMinimize && !shiftHeld && !isMinimized && isVisible)
+                ? m_tracker->IsWindowOnTopLayer(win->hwnd)
+                : false;
+            if (ResolveRunningWindowClickAction(
+                    m_config.clickActiveAppToMinimize, shiftHeld, isMinimized, isVisible, onTopLayer) == SlotClickAction::Minimize)
+            {
+                WindowTracker::MinimizeWindow(win->hwnd);
+                return;
+            }
             m_tracker->ActivateWindow(win->hwnd, shiftHeld, m_config.pointerFollow);
             return;
         }
@@ -1840,11 +1846,25 @@ namespace winrings
             return;
         if (slot->kind == SlotKind::RecycleBin)
         {
+            if (m_tracker)
+                m_tracker->ArmLaunchForegroundPromotion(3500);
             SlotModel::LaunchPathOrUrl(L"shell:RecycleBinFolder");
             return;
         }
+        if (IsWinRingsHostExecutablePath(slot->pathOrUrl) && slot->arguments.empty() && !slot->runAsAdmin &&
+            m_callbacks.openSettings)
+        {
+            if (m_tracker)
+                m_tracker->ArmLaunchForegroundPromotion(3500);
+            m_callbacks.openSettings();
+            return;
+        }
         if (!slot->pathOrUrl.empty())
+        {
+            if (m_tracker)
+                m_tracker->ArmLaunchForegroundPromotion(3500);
             SlotModel::LaunchPathOrUrl(slot->pathOrUrl, slot->arguments, slot->runAsAdmin);
+        }
     }
 
     void RingOverlay::AppendFilterChar(wchar_t ch)
@@ -1871,7 +1891,6 @@ namespace winrings
         m_visibleSlots = m_allSlots;
         m_slotSearchMatched.assign(m_visibleSlots.size(), true);
         m_slotScales.assign(m_visibleSlots.size(), kIdleSlotScale);
-        m_lastWcaRegionHash = 0;
         m_rankedMatches.clear();
         m_rankedMatchCursor = -1;
 
@@ -1898,6 +1917,9 @@ namespace winrings
             const std::wstring k2 = CanonicalSearchKey(rawTarget);
             if (!k2.empty())
                 excludeTargets.insert(k2);
+            const std::wstring aumid = ExtractShellAppsFolderAumid(rawTarget);
+            if (!aumid.empty())
+                excludeTargets.insert(ToLowerFold(aumid));
         };
         auto isTargetExcluded = [&](const std::wstring& rawTarget) -> bool {
             if (rawTarget.empty())
@@ -2066,8 +2088,9 @@ namespace winrings
             m_submenuHasArcTrack = true;
             m_submenuArcLayout = ComputeIconArcLayout(
                 kCenterDip, kCenterDip, -kPi * 0.5, geom.outerRadius,
-                sysCount, 40.0, 12.0, 4.01426, false);
-            m_submenuCardRects = m_submenuArcLayout.rects;
+                sysCount, geom.iconSize, 12.0, 4.01426, false);
+            m_submenuBaseCardRects = m_submenuArcLayout.rects;
+            m_submenuCardRects = m_submenuBaseCardRects;
             m_submenuCards.reserve(m_submenuCardRects.size());
             for (size_t j = 0; j < m_submenuCardRects.size(); ++j)
             {
@@ -2186,14 +2209,37 @@ namespace winrings
                 anyActive = true;
                 subChanged = true;
             }
-            else
+            else if (std::abs(diff) > 1e-6)
             {
                 card.currentScale = card.targetScale;
+                subChanged = true;
+            }
+        }
+
+        const double orbitalTarget = m_orbitalOpen ? 1.0 : 0.0;
+        const double orbitalDiff = orbitalTarget - m_orbitalProgress;
+        if (std::abs(orbitalDiff) > 0.005)
+        {
+            m_orbitalProgress += orbitalDiff * 0.42;
+            anyActive = true;
+        }
+        else if (std::abs(orbitalDiff) > 1e-6)
+        {
+            m_orbitalProgress = orbitalTarget;
+            if (!m_orbitalOpen)
+            {
+                m_orbitalSlotIndex = -1;
+                m_orbitalClosingSlotIndex = -1;
+                m_orbitalItems.clear();
             }
         }
 
         if (subChanged)
+        {
+            RefreshActiveSubmenuCardRects();
             SyncDwmThumbnails();
+            UpdateOverlayHitRegion();
+        }
 
         if (m_dragActive && m_springSlotIndex >= 0 && !m_springTriggered &&
             m_springSlotIndex < static_cast<int>(m_visibleSlots.size()))
@@ -2228,6 +2274,12 @@ namespace winrings
 
     std::wstring RingOverlay::BuildFilterSummary() const
     {
+        if (m_orbitalOpen)
+        {
+            if (m_orbitalHoveredIndex >= 0 && m_orbitalHoveredIndex < static_cast<int>(m_orbitalItems.size()))
+                return m_orbitalItems[static_cast<size_t>(m_orbitalHoveredIndex)].label;
+            return m_orbitalTargetSlot.label;
+        }
         if (m_reorderActive && m_reorderCurrentIndex >= 0 &&
             m_reorderCurrentIndex < static_cast<int>(m_visibleSlots.size()))
         {
@@ -2291,19 +2343,21 @@ namespace winrings
         return annulus;
     }
 
-    Microsoft::WRL::ComPtr<ID2D1Geometry> RingOverlay::BuildCurvedArcGeometry(const IconArcLayout& arc) const
+    Microsoft::WRL::ComPtr<ID2D1Geometry> RingOverlay::BuildCurvedArcGeometry(
+        const IconArcLayout& arc, float radialOffsetDip) const
     {
         if (!m_d2dFactory || arc.rects.empty())
             return nullptr;
+
+        const float halfW = (std::max)(1.0f, static_cast<float>(arc.trackWidthDip * 0.5) + radialOffsetDip);
 
         if (arc.rects.size() == 1)
         {
             const float cx = static_cast<float>(arc.rects[0].left + arc.rects[0].width * 0.5);
             const float cy = static_cast<float>(arc.rects[0].top + arc.rects[0].height * 0.5);
-            const float r = static_cast<float>(arc.trackWidthDip * 0.5);
             Microsoft::WRL::ComPtr<ID2D1EllipseGeometry> eg;
             if (SUCCEEDED(m_d2dFactory->CreateEllipseGeometry(
-                D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), eg.GetAddressOf())))
+                D2D1::Ellipse(D2D1::Point2F(cx, cy), halfW, halfW), eg.GetAddressOf())))
                 return eg;
             return nullptr;
         }
@@ -2314,58 +2368,61 @@ namespace winrings
         if (span >= kTwoPi - 0.05)
             span = kTwoPi - 0.05;
 
+        // Exact analytical concentric capsule-arc (4 true circular ArcSegments, zero Widen() faceting):
+        // outer arc (rOut) -> semicircular end cap (halfW) -> inner arc (rIn) -> semicircular start cap (halfW).
         const float centerXY = static_cast<float>(kCenterDip);
-        const float r = static_cast<float>(arc.arcRadius);
-        const D2D1_POINT_2F pStart{
-            centerXY + r * static_cast<float>(std::cos(arc.startAngleRad)),
-            centerXY + r * static_cast<float>(std::sin(arc.startAngleRad))
-        };
-        const D2D1_POINT_2F pEnd{
-            centerXY + r * static_cast<float>(std::cos(arc.startAngleRad + span)),
-            centerXY + r * static_cast<float>(std::sin(arc.startAngleRad + span))
-        };
+        const float rCenter = static_cast<float>(arc.arcRadius);
+        const float rOut = rCenter + halfW;
+        const float rIn = (std::max)(1.0f, rCenter - halfW);
+        const double a0 = arc.startAngleRad;
+        const double a1 = a0 + span;
 
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> arcGeo;
-        if (FAILED(m_d2dFactory->CreatePathGeometry(arcGeo.GetAddressOf())) || !arcGeo)
+        const float c0 = static_cast<float>(std::cos(a0));
+        const float s0 = static_cast<float>(std::sin(a0));
+        const float c1 = static_cast<float>(std::cos(a1));
+        const float s1 = static_cast<float>(std::sin(a1));
+
+        const D2D1_POINT_2F pOut0{ centerXY + rOut * c0, centerXY + rOut * s0 };
+        const D2D1_POINT_2F pOut1{ centerXY + rOut * c1, centerXY + rOut * s1 };
+        const D2D1_POINT_2F pIn1{ centerXY + rIn * c1, centerXY + rIn * s1 };
+        const D2D1_POINT_2F pIn0{ centerXY + rIn * c0, centerXY + rIn * s0 };
+        const D2D1_ARC_SIZE mainArcSize = (span > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+
+        Microsoft::WRL::ComPtr<ID2D1PathGeometry> geo;
+        if (FAILED(m_d2dFactory->CreatePathGeometry(geo.GetAddressOf())) || !geo)
             return nullptr;
         Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(arcGeo->Open(sink.GetAddressOf())) || !sink)
+        if (FAILED(geo->Open(sink.GetAddressOf())) || !sink)
             return nullptr;
-        sink->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+
+        sink->BeginFigure(pOut0, D2D1_FIGURE_BEGIN_FILLED);
+        // 1. Outer concentric circular arc (parallel to main ring)
         sink->AddArc(D2D1::ArcSegment(
-            pEnd,
-            D2D1::SizeF(r, r),
-            0.0f,
-            D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            (span > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        sink->Close();
-
-        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
-        Microsoft::WRL::ComPtr<ID2D1StrokeStyle> roundStyle;
-        m_d2dFactory->CreateStrokeStyle(ssp, nullptr, 0, roundStyle.GetAddressOf());
-
-        Microsoft::WRL::ComPtr<ID2D1PathGeometry> widenedGeo;
-        if (FAILED(m_d2dFactory->CreatePathGeometry(widenedGeo.GetAddressOf())) || !widenedGeo)
+            pOut1, D2D1::SizeF(rOut, rOut), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, mainArcSize));
+        // 2. Exact semicircular end cap at a1 (sweeps outward clockwise)
+        sink->AddArc(D2D1::ArcSegment(
+            pIn1, D2D1::SizeF(halfW, halfW), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        // 3. Inner concentric circular arc (parallel to main ring)
+        sink->AddArc(D2D1::ArcSegment(
+            pIn0, D2D1::SizeF(rIn, rIn), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, mainArcSize));
+        // 4. Exact semicircular start cap at a0 (sweeps outward clockwise)
+        sink->AddArc(D2D1::ArcSegment(
+            pOut0, D2D1::SizeF(halfW, halfW), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        if (FAILED(sink->Close()))
             return nullptr;
-        Microsoft::WRL::ComPtr<ID2D1GeometrySink> widenedSink;
-        if (FAILED(widenedGeo->Open(widenedSink.GetAddressOf())) || !widenedSink)
-            return nullptr;
-        if (SUCCEEDED(arcGeo->Widen(static_cast<float>(arc.trackWidthDip), roundStyle.Get(),
-            nullptr, 0.25f, widenedSink.Get())))
-        {
-            widenedSink->Close();
-            return widenedGeo;
-        }
-        return nullptr;
+        return geo;
     }
 
-    void RingOverlay::DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, bool paintFill, bool paintNoise)
+    void RingOverlay::DrawCurvedArcTrack(
+        ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc,
+        float dpiScale, bool paintFill, bool paintNoise)
     {
         if (!m_d2dContext || !arcGeo || arc.rects.empty())
             return;
+
+        const float safeDpi = (std::max)(0.5f, dpiScale);
+        const float onePx = 1.0f / safeDpi;
 
         auto mkBrush = [&](D2D1_COLOR_F col) {
             Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> b;
@@ -2380,14 +2437,26 @@ namespace winrings
         }
         if (paintNoise && m_noiseBrush && tc.noiseOpacity > 0.002f)
             m_d2dContext->FillGeometry(arcGeo, m_noiseBrush.Get());
-        if (m_wcaBackdropActive)
+
+        // Flush 3D glass bevel centered directly on the exact arc boundary.
+        D2D1_RECT_F bounds{};
+        if (SUCCEEDED(arcGeo->GetBounds(nullptr, &bounds)) && bounds.bottom > bounds.top + 1.0f)
         {
-            if (auto eb = mkBrush(tc.edgeBridgeColor))
-                m_d2dContext->DrawGeometry(arcGeo, eb.Get(), 2.2f);
-        }
-        if (auto b = mkBrush(tc.ringStroke))
-        {
-            m_d2dContext->DrawGeometry(arcGeo, b.Get(), 0.95f);
+            D2D1_GRADIENT_STOP stops[3] = {
+                { 0.0f, tc.outerBezelTop },
+                { 0.52f, tc.outerBezelMid },
+                { 1.0f, tc.outerBezelBot }
+            };
+            Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> gsc;
+            Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> lgb;
+            const float midX = (bounds.left + bounds.right) * 0.5f;
+            if (SUCCEEDED(m_d2dContext->CreateGradientStopCollection(stops, 3, gsc.GetAddressOf())) &&
+                SUCCEEDED(m_d2dContext->CreateLinearGradientBrush(
+                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(midX, bounds.top), D2D1::Point2F(midX, bounds.bottom)),
+                    gsc.Get(), lgb.GetAddressOf())) && lgb)
+            {
+                m_d2dContext->DrawGeometry(arcGeo, lgb.Get(), onePx);
+            }
         }
     }
 
@@ -2399,27 +2468,15 @@ namespace winrings
         const SwitcherConfig effCfg = ResolveEffectiveConfigForSystem(m_config);
         SyncBackdropBackend(effCfg.surfaceTexture, effCfg);
         const ThemeColors tc = ComputeRingMaterial(effCfg, m_dpiScale);
-        const bool wcaActive = !effCfg.disableRingBlur &&
-            (m_activeBackend == ActiveBackdropBackend::WcaDualHwnd) &&
-            m_wcaBackdropActive && m_wcaBackdropHwnd != nullptr;
         const bool acrylicActive = !effCfg.disableRingBlur &&
             (m_activeBackend == ActiveBackdropBackend::TaskbarComposition) &&
             m_acrylicBackdrop.IsActive() && m_maskSwapChain && m_maskTargetBitmap;
-        const bool hasLiveBackdrop = wcaActive || acrylicActive;
-        if (wcaActive)
+        const bool hasLiveBackdrop = acrylicActive;
+        if (acrylicActive)
         {
-            UpdateWcaMaterial(tc);
-        }
-        else
-        {
-            if (effCfg.disableRingBlur && m_wcaBackdropHwnd && IsWindow(m_wcaBackdropHwnd))
-                ShowWindow(m_wcaBackdropHwnd, SW_HIDE);
-            if (acrylicActive)
-            {
-                AcrylicMaterialParams p = AcrylicParamsFromMaterial(tc);
-                p.blurSigma *= static_cast<float>((std::max)(1.0, m_dpiScale));
-                m_acrylicBackdrop.UpdateMaterial(p);
-            }
+            AcrylicMaterialParams p = AcrylicParamsFromMaterial(tc);
+            p.blurSigma *= static_cast<float>((std::max)(1.0, m_dpiScale));
+            m_acrylicBackdrop.UpdateMaterial(p);
         }
 
         const RingGeometry geom = ActiveGeometry();
@@ -2487,15 +2544,15 @@ namespace winrings
                 D2D1::RectF(centerPt.x - cw * 0.5f, cy - ch * 0.5f, centerPt.x + cw * 0.5f, cy + ch * 0.5f),
                 14.0f, 14.0f);
         }
+        m_lastHasSearchPill = hasQuery;
+        m_lastSearchPillRectDip = hasQuery ? searchPill.rect : D2D1::RectF();
+        m_lastHasCenterPill = hasSummary;
+        m_lastCenterPillRectDip = hasSummary ? centerPill.rect : D2D1::RectF();
+        if (m_isOpen)
+            UpdateOverlayHitRegion();
 
-        // Pass A (when native WCA backdrop is active): sync exact SetWindowRgn
-        if (wcaActive)
-        {
-            UpdateWcaRegion(dpiScale, openScale, outerR, holeR, curvedArcGeo != nullptr,
-                hasQuery, searchPill, hasSummary, centerPill);
-        }
-        // Pass A-fallback (when Windows.UI.Composition acrylic is active): render antialiased alpha mask.
-        else if (acrylicActive)
+        // Pass A (when Windows::UI::Composition HostBackdrop acrylic is active): render antialiased alpha mask.
+        if (acrylicActive)
         {
             m_d2dContext->SetTarget(m_maskTargetBitmap.Get());
             m_d2dContext->BeginDraw();
@@ -2513,17 +2570,16 @@ namespace winrings
 
                 if ((m_expandedSlotIndex >= 0 || m_searchArcActive) && !m_submenuCards.empty())
                 {
-                    for (const auto& card : m_submenuCards)
+                    for (size_t i = 0; i < m_submenuCards.size(); ++i)
                     {
-                        if (!card.window)
+                        if (!m_submenuCards[i].window)
                             continue;
-                        const float s = static_cast<float>(card.currentScale);
-                        const float cx = static_cast<float>(card.boundsDip.left + card.boundsDip.width * 0.5);
-                        const float cy = static_cast<float>(card.boundsDip.top + card.boundsDip.height * 0.5);
-                        const float hw = static_cast<float>(card.boundsDip.width * 0.5) * s;
-                        const float hh = static_cast<float>(card.boundsDip.height * 0.5) * s;
+                        const RectD& rc = (i < m_submenuCardRects.size()) ? m_submenuCardRects[i] : m_submenuCards[i].boundsDip;
+                        const float cr = m_submenuIsTitleColumn ? 8.0f : 10.0f;
                         m_d2dContext->FillRoundedRectangle(
-                            D2D1::RoundedRect(D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh), 8.0f, 8.0f),
+                            D2D1::RoundedRect(D2D1::RectF(
+                                static_cast<float>(rc.left), static_cast<float>(rc.top),
+                                static_cast<float>(rc.Right()), static_cast<float>(rc.Bottom())), cr, cr),
                             maskBrush.Get());
                     }
                 }
@@ -2532,6 +2588,18 @@ namespace winrings
                     m_d2dContext->FillRoundedRectangle(searchPill, maskBrush.Get());
                 if (hasSummary)
                     m_d2dContext->FillRoundedRectangle(centerPill, maskBrush.Get());
+                if (m_orbitalOpen && !m_orbitalItems.empty())
+                {
+                    const D2D1_POINT_2F orbCenter{
+                        static_cast<float>(m_orbitalGeom.centerDip.x),
+                        static_cast<float>(m_orbitalGeom.centerDip.y)
+                    };
+                    const float orbInnerR = static_cast<float>(m_orbitalGeom.haloInnerRadiusDip);
+                    const float orbOuterR = static_cast<float>(m_orbitalGeom.haloOuterRadiusDip);
+                    const float orbMidR = (orbInnerR + orbOuterR) * 0.5f;
+                    const float orbBandW = orbOuterR - orbInnerR;
+                    m_d2dContext->DrawEllipse(D2D1::Ellipse(orbCenter, orbMidR, orbMidR), maskBrush.Get(), orbBandW);
+                }
             }
 
             const HRESULT maskEndHr = m_d2dContext->EndDraw();
@@ -2545,9 +2613,9 @@ namespace winrings
             m_maskSwapChain->Present(0, 0);
         }
 
-        // Pass B: Foreground content
+        // Pass B: Foreground content (hairline rims, icons, running dots, hover reveal, magnifier, typography).
         EnsureNoiseBrush();
-        const bool useNoise = (!effCfg.disableRingBlur && !wcaActive && m_noiseBrush != nullptr && tc.noiseOpacity > 0.002f);
+        const bool useNoise = (!effCfg.disableRingBlur && m_noiseBrush != nullptr && tc.noiseOpacity > 0.002f);
         if (useNoise)
             m_noiseBrush->SetOpacity(tc.noiseOpacity);
 
@@ -2571,20 +2639,8 @@ namespace winrings
         if (useNoise && annulusGeo)
             m_d2dContext->FillGeometry(annulusGeo.Get(), m_noiseBrush.Get());
 
-        if (wcaActive)
-        {
-            if (auto br = mkBrush(tc.edgeBridgeColor))
-            {
-                m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, outerR - 0.9f, outerR - 0.9f), br.Get(), 2.0f);
-                m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, holeR + 0.9f, holeR + 0.9f), br.Get(), 2.0f);
-            }
-        }
-
-        if (auto shBr = mkBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, tc.isLightText ? 0.30f : 0.14f)))
-        {
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, outerR + 0.65f, outerR + 0.65f), shBr.Get(), 1.3f);
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, holeR - 0.55f, holeR - 0.55f), shBr.Get(), 1.1f);
-        }
+        // Antialiased 1-physical-pixel 3D glass bevels centered flush on outerR and holeR
+        const float onePx = 1.0f / (std::max)(0.5f, dpiScale);
 
         auto makeRimGradient = [&](float yTop, float yBot, D2D1_COLOR_F cTop, D2D1_COLOR_F cMid, D2D1_COLOR_F cBot) {
             Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> lgb;
@@ -2606,17 +2662,18 @@ namespace winrings
         if (auto outerGrad = makeRimGradient(centerPt.y - outerR, centerPt.y + outerR,
             tc.outerBezelTop, tc.outerBezelMid, tc.outerBezelBot))
         {
-            constexpr float kOuterRimW = 1.05f;
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, outerR - kOuterRimW * 0.5f, outerR - kOuterRimW * 0.5f),
-                outerGrad.Get(), kOuterRimW);
+            m_d2dContext->DrawEllipse(
+                D2D1::Ellipse(centerPt, outerR, outerR),
+                outerGrad.Get(), onePx);
         }
 
+        // Optically recessed inner bevel centered flush on holeR
         if (auto innerGrad = makeRimGradient(centerPt.y - holeR, centerPt.y + holeR,
             tc.innerBezelTop, tc.innerBezelMid, tc.innerBezelBot))
         {
-            constexpr float kInnerRimW = 0.95f;
-            m_d2dContext->DrawEllipse(D2D1::Ellipse(centerPt, holeR + kInnerRimW * 0.5f, holeR + kInnerRimW * 0.5f),
-                innerGrad.Get(), kInnerRimW);
+            m_d2dContext->DrawEllipse(
+                D2D1::Ellipse(centerPt, holeR, holeR),
+                innerGrad.Get(), onePx);
         }
 
         // 1b. Selection Indicator (SectorWedge / PointerLine) styled with tc.accent
@@ -2710,6 +2767,8 @@ namespace winrings
 
         // 2. Slot icons, running dots, selection circle & count badge
         const bool searchFiltering = !m_filterQuery.empty();
+        const int animOrbitalIdx = m_orbitalOpen ? m_orbitalSlotIndex : m_orbitalClosingSlotIndex;
+        const bool hasOrbitalShift = (animOrbitalIdx >= 0 && m_orbitalProgress > 0.001);
         for (int pass = 0; pass < 2; ++pass)
         {
             for (int i = 0; i < slotCount; ++i)
@@ -2721,15 +2780,31 @@ namespace winrings
                 const RingSlot& slot = m_visibleSlots[static_cast<size_t>(i)];
                 const bool matchedInSearch = !searchFiltering ||
                     (i < static_cast<int>(m_slotSearchMatched.size()) && m_slotSearchMatched[static_cast<size_t>(i)]);
-                const float dimAlpha = matchedInSearch ? 1.0f : 0.22f;
+                float dimAlpha = matchedInSearch ? 1.0f : 0.22f;
 
-                const double angle = GetSlotAngle(i, slotCount);
-                const PointD pos = GetSlotCenter(kCenterDip, kCenterDip, geom.ringRadius, i, slotCount);
+                double angle = GetSlotAngle(i, slotCount);
+                if (hasOrbitalShift)
+                {
+                    angle += ComputeOrbitalSlotAngleOffsetRad(i, animOrbitalIdx, slotCount, m_orbitalProgress);
+                    if (i != animOrbitalIdx)
+                        dimAlpha *= (1.0f - 0.35f * static_cast<float>(m_orbitalProgress));
+                }
+                const PointD pos{
+                    kCenterDip + geom.ringRadius * std::cos(angle),
+                    kCenterDip + geom.ringRadius * std::sin(angle)
+                };
                 float scale = static_cast<float>(i < static_cast<int>(m_slotScales.size())
                     ? m_slotScales[static_cast<size_t>(i)] : kIdleSlotScale);
+                if (hasOrbitalShift && i == animOrbitalIdx)
+                    scale = static_cast<float>(ComputeOrbitalTargetIconScale(scale, m_orbitalProgress));
                 if (m_dragActive && i == m_springSlotIndex)
                     scale *= static_cast<float>(m_springPulseScale);
-                const float haloR = static_cast<float>(geom.iconSize * 0.72) * (scale / static_cast<float>(kSelectedSlotScale));
+                float haloR = static_cast<float>(geom.iconSize * 0.72) * (scale / static_cast<float>(kSelectedSlotScale));
+                if (hasOrbitalShift && i == animOrbitalIdx)
+                {
+                    const float targetHaloR = static_cast<float>(m_orbitalGeom.haloInnerRadiusDip);
+                    haloR = haloR + (targetHaloR - haloR) * static_cast<float>(m_orbitalProgress);
+                }
                 const D2D1_POINT_2F sc{ static_cast<float>(pos.x), static_cast<float>(pos.y) };
 
                 if (m_reorderActive && i == m_reorderCurrentIndex)
@@ -2757,9 +2832,10 @@ namespace winrings
                         m_d2dContext->FillEllipse(D2D1::Ellipse(dotPt, dotR, dotR), b.Get());
                 }
 
+                // Selection circle + subtle Fluent radial glow strictly on the hovered/selected icon
                 if (selected)
                 {
-                    D2D1_COLOR_F g0 = tc.hoverRevealColor; g0.a = (m_config.theme == RingTheme::A4S) ? 0.30f : 0.36f;
+                    D2D1_COLOR_F g0 = tc.hoverRevealColor; g0.a = 0.32f;
                     D2D1_COLOR_F g1 = tc.hoverRevealColor; g1.a = 0.0f;
                     D2D1_GRADIENT_STOP stops[2] = { { 0.0f, g0 }, { 1.0f, g1 } };
                     Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> gsc;
@@ -2785,9 +2861,15 @@ namespace winrings
                 {
                     if (auto bmp = GetOrCreateD2DBitmap(slot.iconBitmap.Get()))
                     {
-                        const float iconHalf = static_cast<float>(geom.iconSize * 0.46) * scale;
-                        const D2D1_RECT_F dst = D2D1::RectF(sc.x - iconHalf, sc.y - iconHalf, sc.x + iconHalf, sc.y + iconHalf);
-                        m_d2dContext->DrawBitmap(bmp.Get(), dst, iconAlpha);
+                        const float targetScale = static_cast<float>(selected ? kSelectedSlotScale : kIdleSlotScale);
+                        const bool settled = (openScale >= 0.999f) &&
+                            (std::abs(scale - targetScale) < 0.006f) &&
+                            !(m_dragActive && i == m_springSlotIndex);
+                        const float iconSizeDip = static_cast<float>(geom.iconSize * 0.92) * scale;
+                        const IconRectF ir = ComputeCrispIconDestRectDip(sc.x, sc.y, iconSizeDip, dpiScale, settled);
+                        const D2D1_RECT_F dst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                        m_d2dContext->DrawBitmap(
+                            bmp.Get(), &dst, iconAlpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
                     }
                 }
                 else if (m_glyphFormat)
@@ -2868,37 +2950,57 @@ namespace winrings
             }
         }
 
-        // 3. Submenu cards (Folders/Collections/Search curved arc + DWM window cards with X close button)
+        // 3. Submenu cards (Downloads/Folders/Collections/Search continuous curved half-ring + PIP window previews)
         if ((m_expandedSlotIndex >= 0 || m_searchArcActive) && !m_submenuCards.empty())
         {
             if (curvedArcGeo)
-                DrawCurvedArcTrack(curvedArcGeo.Get(), m_submenuArcLayout, tc, !hasLiveBackdrop, useNoise);
+                DrawCurvedArcTrack(curvedArcGeo.Get(), m_submenuArcLayout, tc, dpiScale, !hasLiveBackdrop, useNoise);
 
-            for (size_t i = 0; i < m_submenuCards.size(); ++i)
+            const float arcHalfW = (m_submenuHasArcTrack && m_submenuArcLayout.trackWidthDip > 4.0)
+                ? static_cast<float>(m_submenuArcLayout.trackWidthDip * 0.5)
+                : 28.0f;
+
+            auto drawSubmenuCard = [&](size_t i)
             {
                 const auto& card = m_submenuCards[i];
                 const bool sel = (static_cast<int>(i) == m_selectedSubIndex);
                 const float s = static_cast<float>(card.currentScale);
-                const float cx = static_cast<float>(card.boundsDip.left + card.boundsDip.width * 0.5);
-                const float cy = static_cast<float>(card.boundsDip.top + card.boundsDip.height * 0.5);
-                const float hw = static_cast<float>(card.boundsDip.width * 0.5) * s;
-                const float hh = static_cast<float>(card.boundsDip.height * 0.5) * s;
-                const D2D1_RECT_F rect = D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh);
+                D2D1_RECT_F rect{};
+                float cx = 0.0f, cy = 0.0f, hw = 0.0f, hh = 0.0f;
+                if (card.window && i < m_submenuCardRects.size())
+                {
+                    const RectD& rc = m_submenuCardRects[i];
+                    rect = D2D1::RectF(
+                        static_cast<float>(rc.left), static_cast<float>(rc.top),
+                        static_cast<float>(rc.Right()), static_cast<float>(rc.Bottom()));
+                    cx = (rect.left + rect.right) * 0.5f;
+                    cy = (rect.top + rect.bottom) * 0.5f;
+                    hw = (rect.right - rect.left) * 0.5f;
+                    hh = (rect.bottom - rect.top) * 0.5f;
+                }
+                else
+                {
+                    cx = static_cast<float>(card.boundsDip.left + card.boundsDip.width * 0.5);
+                    cy = static_cast<float>(card.boundsDip.top + card.boundsDip.height * 0.5);
+                    hw = static_cast<float>(card.boundsDip.width * 0.5) * s;
+                    hh = static_cast<float>(card.boundsDip.height * 0.5) * s;
+                    rect = D2D1::RectF(cx - hw, cy - hh, cx + hw, cy + hh);
+                }
 
                 if (card.subSlot)
                 {
                     if (sel)
                     {
                         const D2D1_POINT_2F cc{ cx, cy };
-                        const float hoverR = (std::max)(hw, hh) + 2.5f;
-                        D2D1_COLOR_F g0 = tc.hoverRevealColor; g0.a = (m_config.theme == RingTheme::A4S) ? 0.34f : 0.40f;
+                        const float hoverR = (std::min)(arcHalfW - 4.5f, (std::max)(hw, hh) + 1.5f);
+                        D2D1_COLOR_F g0 = tc.hoverRevealColor; g0.a = 0.30f;
                         D2D1_COLOR_F g1 = tc.hoverRevealColor; g1.a = 0.0f;
                         D2D1_GRADIENT_STOP stops[2] = { { 0.0f, g0 }, { 1.0f, g1 } };
                         Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> gsc;
                         if (SUCCEEDED(m_d2dContext->CreateGradientStopCollection(stops, 2, gsc.GetAddressOf())))
                         {
                             Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> glow;
-                            const float gr = hoverR * 1.45f;
+                            const float gr = (std::min)(arcHalfW - 1.5f, hoverR * 1.25f);
                             if (SUCCEEDED(m_d2dContext->CreateRadialGradientBrush(
                                 D2D1::RadialGradientBrushProperties(cc, D2D1::Point2F(0, 0), gr, gr), gsc.Get(), glow.GetAddressOf())))
                             {
@@ -2908,14 +3010,19 @@ namespace winrings
                         if (auto b = mkBrush(tc.slotSelectedFill))
                             m_d2dContext->FillEllipse(D2D1::Ellipse(cc, hoverR, hoverR), b.Get());
                         if (auto b = mkBrush(tc.hoverRim))
-                            m_d2dContext->DrawEllipse(D2D1::Ellipse(cc, hoverR, hoverR), b.Get(), 1.4f);
+                            m_d2dContext->DrawEllipse(D2D1::Ellipse(cc, hoverR, hoverR), b.Get(), 1.15f);
                     }
                     if (card.subSlot->iconBitmap)
                     {
                         if (auto bmp = GetOrCreateD2DBitmap(card.subSlot->iconBitmap.Get()))
                         {
-                            const float ih = (std::min)(hw, hh) * 0.92f;
-                            m_d2dContext->DrawBitmap(bmp.Get(), D2D1::RectF(cx - ih, cy - ih, cx + ih, cy + ih), 1.0f);
+                            const bool settled = (openScale >= 0.999f) &&
+                                (std::abs(card.currentScale - card.targetScale) < 0.006);
+                            const float subSizeDip = static_cast<float>(geom.iconSize * 0.92 * kIdleSlotScale) * s;
+                            const IconRectF ir = ComputeCrispIconDestRectDip(cx, cy, subSizeDip, dpiScale, settled);
+                            const D2D1_RECT_F dst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                            m_d2dContext->DrawBitmap(
+                                bmp.Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
                         }
                     }
                     else if (m_titleFormat && !card.subSlot->label.empty())
@@ -2927,56 +3034,181 @@ namespace winrings
                 }
                 else if (card.window)
                 {
-                    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, 8.0f, 8.0f);
+                    const float cornerR = m_submenuIsTitleColumn ? 8.0f : 10.0f;
+                    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rect, cornerR, cornerR);
+                    const RectD scaledRectDip{ rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top };
+                    const PipCardAnatomy anatomy = ComputePipCardAnatomy(scaledRectDip, m_submenuIsTitleColumn);
+                    const bool closeHot = (static_cast<int>(i) == m_hoveredCloseSubIndex);
+
+                    // Elevated outer depth glow on hovered/expanded PIP card (stays crisp inside hit region)
+                    if (sel && !m_submenuIsTitleColumn)
+                    {
+                        const D2D1_ROUNDED_RECT glowRr = D2D1::RoundedRect(
+                            D2D1::RectF(rect.left - 1.5f, rect.top - 1.5f, rect.right + 1.5f, rect.bottom + 1.5f),
+                            cornerR + 1.5f, cornerR + 1.5f);
+                        D2D1_COLOR_F glowCol = tc.accent;
+                        glowCol.a = (card.currentScale > 1.01) ? 0.24f : 0.16f;
+                        if (auto gb = mkBrush(glowCol))
+                            m_d2dContext->DrawRoundedRectangle(glowRr, gb.Get(), 2.5f);
+                    }
+
+                    // Clean glass surface + elevation border
                     if (!hasLiveBackdrop)
                     {
                         D2D1_COLOR_F fill = tc.centerFill;
                         if (card.window->isMinimized)
-                            fill.a *= 0.65f;
+                            fill.a *= 0.88f;
                         if (auto b = mkBrush(fill))
                             m_d2dContext->FillRoundedRectangle(rr, b.Get());
                     }
+                    else
+                    {
+                        // Subtle uniform surface wash so header & close button stay crisp over any wallpaper
+                        D2D1_COLOR_F wash = tc.isLightText
+                            ? D2D1::ColorF(18.0f / 255.0f, 18.0f / 255.0f, 22.0f / 255.0f, sel ? 0.34f : 0.24f)
+                            : D2D1::ColorF(1.0f, 1.0f, 1.0f, sel ? 0.34f : 0.22f);
+                        if (auto wb = mkBrush(wash))
+                            m_d2dContext->FillRoundedRectangle(rr, wb.Get());
+                    }
                     if (useNoise)
                         m_d2dContext->FillRoundedRectangle(rr, m_noiseBrush.Get());
-                    if (auto b = mkBrush(sel ? tc.sectorStroke : tc.centerBorder))
-                        m_d2dContext->DrawRoundedRectangle(rr, b.Get(), sel ? 1.5f : (wcaActive ? (std::max)(1.10f, tc.hairlineWidth) : tc.hairlineWidth));
 
-                    if (m_smallFormat)
+                    if (auto b = mkBrush(sel ? tc.accent : tc.centerBorder))
+                        m_d2dContext->DrawRoundedRectangle(rr, b.Get(), sel ? 1.55f : (std::max)(1.0f / dpiScale, 1.0f));
+
+                    // App icon in header (or row)
+                    IWICBitmapSource* slotIconWic = (m_expandedSlotIndex >= 0 &&
+                        m_expandedSlotIndex < static_cast<int>(m_visibleSlots.size()))
+                        ? m_visibleSlots[static_cast<size_t>(m_expandedSlotIndex)].iconBitmap.Get()
+                        : nullptr;
+                    Microsoft::WRL::ComPtr<ID2D1Bitmap1> slotIconD2d = slotIconWic
+                        ? GetOrCreateD2DBitmap(slotIconWic)
+                        : nullptr;
+
+                    if (slotIconD2d && anatomy.iconRect.width > 4.0)
                     {
-                        D2D1_RECT_F textRect = (m_config.windowViewMode == WindowViewMode::TitleColumn)
-                            ? D2D1::RectF(rect.left + 8, rect.top, rect.right - 26.0f, rect.bottom)
-                            : D2D1::RectF(rect.left + 6, rect.bottom - 20.0f, rect.right - 24.0f, rect.bottom - 2.0f);
-                        const std::wstring txt = (card.window->isMinimized && m_config.windowViewMode == WindowViewMode::TitleColumn)
-                            ? (card.window->title + L" (minimized)")
+                        const IconRectF ir = ComputeCrispIconDestRectDip(
+                            static_cast<float>(anatomy.iconRect.left + anatomy.iconRect.width * 0.5),
+                            static_cast<float>(anatomy.iconRect.top + anatomy.iconRect.height * 0.5),
+                            static_cast<float>(anatomy.iconRect.width), dpiScale, true);
+                        const D2D1_RECT_F iconDst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                        m_d2dContext->DrawBitmap(
+                            slotIconD2d.Get(), &iconDst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+                    }
+
+                    // Window title (left-aligned with ellipsis, clear of icon and top-right X button)
+                    if (IDWriteTextFormat* titleFmt = m_pipTitleFormat ? m_pipTitleFormat.Get() : m_smallFormat.Get())
+                    {
+                        const D2D1_RECT_F textRect = D2D1::RectF(
+                            static_cast<float>(anatomy.titleRect.left),
+                            static_cast<float>(anatomy.titleRect.top),
+                            static_cast<float>(anatomy.titleRect.Right()),
+                            static_cast<float>(anatomy.titleRect.Bottom()));
+                        const std::wstring txt = card.window->isMinimized
+                            ? (card.window->title + L" \u00B7 Minimized")
                             : card.window->title;
                         D2D1_COLOR_F txtCol = tc.textColor;
-                        if (card.window->isMinimized) txtCol.a *= 0.72f;
+                        if (card.window->isMinimized)
+                            txtCol.a *= 0.82f;
                         if (auto b = mkBrush(txtCol))
-                            m_d2dContext->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), m_smallFormat.Get(), textRect, b.Get());
+                            m_d2dContext->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), titleFmt, textRect, b.Get());
                     }
 
-                    const int cardIdx = static_cast<int>(i);
-                    const bool closeHot = (cardIdx == m_hoveredCloseSubIndex);
-                    const D2D1_RECT_F closeRc = GetSubmenuCloseRectDip(rect, m_config.windowViewMode);
-                    const float ccx = (closeRc.left + closeRc.right) * 0.5f;
-                    const float ccy = (closeRc.top + closeRc.bottom) * 0.5f;
-                    const float cr = (closeRc.right - closeRc.left) * 0.5f;
-                    const D2D1_COLOR_F closeBg = closeHot
-                        ? D2D1::ColorF(220.0f / 255.0f, 53.0f / 255.0f, 69.0f / 255.0f, 0.94f)
-                        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f);
-                    if (auto cb = mkBrush(closeBg))
-                        m_d2dContext->FillEllipse(D2D1::Ellipse(D2D1::Point2F(ccx, ccy), cr, cr), cb.Get());
-                    const D2D1_COLOR_F closeFg = closeHot
-                        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
-                        : D2D1::ColorF(tc.textColor.r, tc.textColor.g, tc.textColor.b, 0.76f);
-                    if (auto xb = mkBrush(closeFg))
+                    // Top-right close (X) button to close this specific window/tab
+                    const D2D1_RECT_F closeRc = D2D1::RectF(
+                        static_cast<float>(anatomy.closeBtnRect.left),
+                        static_cast<float>(anatomy.closeBtnRect.top),
+                        static_cast<float>(anatomy.closeBtnRect.Right()),
+                        static_cast<float>(anatomy.closeBtnRect.Bottom()));
+                    if (closeHot)
                     {
-                        const float xs = 3.2f;
-                        m_d2dContext->DrawLine(D2D1::Point2F(ccx - xs, ccy - xs), D2D1::Point2F(ccx + xs, ccy + xs), xb.Get(), 1.4f);
-                        m_d2dContext->DrawLine(D2D1::Point2F(ccx + xs, ccy - xs), D2D1::Point2F(ccx - xs, ccy + xs), xb.Get(), 1.4f);
+                        if (auto redBr = mkBrush(D2D1::ColorF(232.0f / 255.0f, 17.0f / 255.0f, 35.0f / 255.0f, 0.94f)))
+                            m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(closeRc, 4.5f, 4.5f), redBr.Get());
+                    }
+                    else if (sel)
+                    {
+                        D2D1_COLOR_F subtleBg = tc.isLightText
+                            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f)
+                            : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.06f);
+                        if (auto bgBr = mkBrush(subtleBg))
+                            m_d2dContext->FillRoundedRectangle(D2D1::RoundedRect(closeRc, 4.5f, 4.5f), bgBr.Get());
+                    }
+                    const D2D1_COLOR_F xCol = closeHot
+                        ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                        : D2D1::ColorF(tc.textColor.r, tc.textColor.g, tc.textColor.b, sel ? 0.78f : 0.48f);
+                    if (auto xBr = mkBrush(xCol))
+                    {
+                        const float xCx = (closeRc.left + closeRc.right) * 0.5f;
+                        const float xCy = (closeRc.top + closeRc.bottom) * 0.5f;
+                        constexpr float kArm = 3.6f;
+                        m_d2dContext->DrawLine(
+                            D2D1::Point2F(xCx - kArm, xCy - kArm),
+                            D2D1::Point2F(xCx + kArm, xCy + kArm), xBr.Get(), 1.35f);
+                        m_d2dContext->DrawLine(
+                            D2D1::Point2F(xCx + kArm, xCy - kArm),
+                            D2D1::Point2F(xCx - kArm, xCy + kArm), xBr.Get(), 1.35f);
+                    }
+
+                    // Inset preview viewport frame (live DWM thumbnail sits inside this rect;
+                    // if unavailable/minimized without DWM surface, show crisp icon fallback instead of blank box)
+                    if (!m_submenuIsTitleColumn && anatomy.thumbViewportRect.width > 12.0 && anatomy.thumbViewportRect.height > 12.0)
+                    {
+                        const D2D1_RECT_F vpRc = D2D1::RectF(
+                            static_cast<float>(anatomy.thumbViewportRect.left),
+                            static_cast<float>(anatomy.thumbViewportRect.top),
+                            static_cast<float>(anatomy.thumbViewportRect.Right()),
+                            static_cast<float>(anatomy.thumbViewportRect.Bottom()));
+                        const D2D1_ROUNDED_RECT vpRR = D2D1::RoundedRect(vpRc, 6.0f, 6.0f);
+
+                        D2D1_COLOR_F vpBg = tc.isLightText
+                            ? D2D1::ColorF(16.0f / 255.0f, 16.0f / 255.0f, 20.0f / 255.0f, card.hasLiveThumb ? 0.45f : 0.62f)
+                            : D2D1::ColorF(232.0f / 255.0f, 234.0f / 255.0f, 240.0f / 255.0f, card.hasLiveThumb ? 0.45f : 0.68f);
+                        if (auto b = mkBrush(vpBg))
+                            m_d2dContext->FillRoundedRectangle(vpRR, b.Get());
+
+                        D2D1_COLOR_F vpStroke = tc.isLightText
+                            ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.10f)
+                            : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.10f);
+                        if (auto b = mkBrush(vpStroke))
+                            m_d2dContext->DrawRoundedRectangle(vpRR, b.Get(), 1.0f / dpiScale);
+
+                        if (!card.hasLiveThumb)
+                        {
+                            const float vpCx = (vpRc.left + vpRc.right) * 0.5f;
+                            const float vpCy = (vpRc.top + vpRc.bottom) * 0.5f;
+                            if (slotIconD2d)
+                            {
+                                const float fbSz = (std::min)(36.0f, (vpRc.bottom - vpRc.top) * 0.46f);
+                                const IconRectF ir = ComputeCrispIconDestRectDip(vpCx, vpCy - 8.0f, fbSz, dpiScale, true);
+                                const D2D1_RECT_F fbDst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                                m_d2dContext->DrawBitmap(
+                                    slotIconD2d.Get(), &fbDst, 0.92f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+                            }
+                            if (m_smallFormat)
+                            {
+                                const wchar_t* statusTxt = card.window->isMinimized ? L"Minimized" : L"Preview unavailable";
+                                if (auto b = mkBrush(tc.mutedTextColor))
+                                {
+                                    m_d2dContext->DrawTextW(statusTxt, static_cast<UINT32>(wcslen(statusTxt)),
+                                        m_smallFormat.Get(),
+                                        D2D1::RectF(vpRc.left + 8.0f, vpCy + 14.0f, vpRc.right - 8.0f, vpRc.bottom - 4.0f),
+                                        b.Get());
+                                }
+                            }
+                        }
                     }
                 }
+            };
+
+            // Paint non-hovered submenu cards first, then paint the hovered/expanded card on top.
+            for (size_t i = 0; i < m_submenuCards.size(); ++i)
+            {
+                if (static_cast<int>(i) == m_selectedSubIndex)
+                    continue;
+                drawSubmenuCard(i);
             }
+            if (m_selectedSubIndex >= 0 && static_cast<size_t>(m_selectedSubIndex) < m_submenuCards.size())
+                drawSubmenuCard(static_cast<size_t>(m_selectedSubIndex));
         }
 
         // 4. Center label / Search Stadium Pill
@@ -2998,8 +3230,9 @@ namespace winrings
             if (useNoise)
                 m_d2dContext->FillRoundedRectangle(searchPill, m_noiseBrush.Get());
             if (auto b = mkBrush(tc.searchBorder))
-                m_d2dContext->DrawRoundedRectangle(searchPill, b.Get(), wcaActive ? (std::max)(1.10f, tc.hairlineWidth) : tc.hairlineWidth);
+                m_d2dContext->DrawRoundedRectangle(searchPill, b.Get(), tc.hairlineWidth);
 
+            // Monochrome #909090 vector magnifier on the left of the search pill
             if (auto mb = mkBrush(Argb(255, 144, 144, 144)))
             {
                 const float iconX = searchPill.rect.left + 11.0f;
@@ -3033,7 +3266,7 @@ namespace winrings
                 m_d2dContext->FillRoundedRectangle(centerPill, m_noiseBrush.Get());
             const bool pinHot = (m_dragActive && m_dragOverCenter);
             if (auto b = mkBrush(pinHot ? tc.accent : tc.centerBorder))
-                m_d2dContext->DrawRoundedRectangle(centerPill, b.Get(), pinHot ? 1.4f : (wcaActive ? (std::max)(1.10f, tc.hairlineWidth) : tc.hairlineWidth));
+                m_d2dContext->DrawRoundedRectangle(centerPill, b.Get(), pinHot ? 1.4f : tc.hairlineWidth);
 
             if (m_titleFormat)
             {
@@ -3054,6 +3287,176 @@ namespace winrings
                 m_d2dContext->FillEllipse(D2D1::Ellipse(centerPt, 3.0f, 3.0f), b.Get());
         }
 
+        // 4b. Native in-overlay Orbital Mini-Ring context menu (instant frame-1 display & clicks)
+        if (m_orbitalOpen && !m_orbitalItems.empty())
+        {
+            const D2D1_POINT_2F orbCenter{
+                static_cast<float>(m_orbitalGeom.centerDip.x),
+                static_cast<float>(m_orbitalGeom.centerDip.y)
+            };
+            const float orbInnerR = static_cast<float>(m_orbitalGeom.haloInnerRadiusDip);
+            const float orbOuterR = static_cast<float>(m_orbitalGeom.haloOuterRadiusDip);
+            const float orbMidR = (orbInnerR + orbOuterR) * 0.5f;
+            const float orbBandW = orbOuterR - orbInnerR;
+
+            // Subtle outer elevation shadow ring so the Orbital Mini-Ring floats above the main ring.
+            if (auto sb = mkBrush(Argb(64, 0, 0, 0)))
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(orbCenter, orbOuterR + 1.75f, orbOuterR + 1.75f), sb.Get(), 3.5f);
+
+            // Rich, high-opacity theme-matched fill so the old main ring's outer/inner lines never bleed through.
+            const D2D1_COLOR_F orbFill{
+                tc.tintR,
+                tc.tintG,
+                tc.tintB,
+                std::clamp(tc.tintAlpha + 0.38f, 0.90f, 0.96f)
+            };
+            if (auto hb = mkBrush(orbFill))
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(orbCenter, orbMidR, orbMidR), hb.Get(), orbBandW);
+
+            if (useNoise)
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(orbCenter, orbMidR, orbMidR), m_noiseBrush.Get(), orbBandW);
+
+            const float orbRimW = tc.hairlineWidth;
+            if (auto rbOut = mkBrush(tc.ringStroke))
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(orbCenter, orbOuterR, orbOuterR), rbOut.Get(), orbRimW);
+            if (auto rbIn = mkBrush(tc.innerRimStroke))
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(orbCenter, orbInnerR, orbInnerR), rbIn.Get(), orbRimW);
+
+            auto drawOrbIcon = [&](ContextIcon icon, D2D1_POINT_2F c, D2D1_COLOR_F col) {
+                auto ib = mkBrush(col);
+                if (!ib)
+                    return;
+                const float s = 1.4f;
+                switch (icon)
+                {
+                case ContextIcon::NewWindow:
+                    m_d2dContext->DrawRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(c.x - 6.0f, c.y - 5.0f, c.x + 6.0f, c.y + 5.0f), 1.6f, 1.6f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 6.0f, c.y - 1.5f), D2D1::Point2F(c.x + 6.0f, c.y - 1.5f), ib.Get(), 1.1f);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x, c.y + 0.5f), D2D1::Point2F(c.x, c.y + 3.5f), ib.Get(), 1.15f);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 1.5f, c.y + 2.0f), D2D1::Point2F(c.x + 1.5f, c.y + 2.0f), ib.Get(), 1.15f);
+                    break;
+                case ContextIcon::WindowDot:
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 5.0f, c.y + 2.5f), D2D1::Point2F(c.x + 5.0f, c.y + 2.5f), ib.Get(), 1.8f);
+                    break;
+                case ContextIcon::CloseWindow:
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 4.5f, c.y - 4.5f), D2D1::Point2F(c.x + 4.5f, c.y + 4.5f), ib.Get(), 1.65f);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x + 4.5f, c.y - 4.5f), D2D1::Point2F(c.x - 4.5f, c.y + 4.5f), ib.Get(), 1.65f);
+                    break;
+                case ContextIcon::EndTask:
+                    m_d2dContext->DrawEllipse(D2D1::Ellipse(c, 5.5f, 5.5f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 3.6f, c.y - 3.6f), D2D1::Point2F(c.x + 3.6f, c.y + 3.6f), ib.Get(), s);
+                    break;
+                case ContextIcon::Folder:
+                {
+                    D2D1_RECT_F fr = D2D1::RectF(c.x - 6.0f, c.y - 3.0f, c.x + 6.0f, c.y + 5.0f);
+                    m_d2dContext->DrawRoundedRectangle(D2D1::RoundedRect(fr, 1.3f, 1.3f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 6.0f, c.y - 3.0f), D2D1::Point2F(c.x - 4.0f, c.y - 5.2f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 4.0f, c.y - 5.2f), D2D1::Point2F(c.x - 0.5f, c.y - 5.2f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 0.5f, c.y - 5.2f), D2D1::Point2F(c.x + 1.0f, c.y - 3.0f), ib.Get(), s);
+                    break;
+                }
+                case ContextIcon::Pin:
+                case ContextIcon::Unpin:
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 3.5f, c.y - 4.5f), D2D1::Point2F(c.x + 3.5f, c.y - 4.5f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 2.5f, c.y - 4.5f), D2D1::Point2F(c.x - 2.5f, c.y + 0.5f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x + 2.5f, c.y - 4.5f), D2D1::Point2F(c.x + 2.5f, c.y + 0.5f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 4.5f, c.y + 0.5f), D2D1::Point2F(c.x + 4.5f, c.y + 0.5f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x, c.y + 0.5f), D2D1::Point2F(c.x, c.y + 5.5f), ib.Get(), s);
+                    if (icon == ContextIcon::Unpin)
+                        m_d2dContext->DrawLine(D2D1::Point2F(c.x - 5.5f, c.y - 5.5f), D2D1::Point2F(c.x + 5.5f, c.y + 5.5f), ib.Get(), 1.55f);
+                    break;
+                case ContextIcon::Search:
+                    m_d2dContext->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(c.x - 1.2f, c.y - 1.2f), 4.0f, 4.0f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x + 1.8f, c.y + 1.8f), D2D1::Point2F(c.x + 5.2f, c.y + 5.2f), ib.Get(), 1.6f);
+                    break;
+                case ContextIcon::Trash:
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 5.0f, c.y - 3.5f), D2D1::Point2F(c.x + 5.0f, c.y - 3.5f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x - 2.0f, c.y - 5.5f), D2D1::Point2F(c.x + 2.0f, c.y - 5.5f), ib.Get(), s);
+                    m_d2dContext->DrawRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(c.x - 3.8f, c.y - 3.5f, c.x + 3.8f, c.y + 5.5f), 1.0f, 1.0f), ib.Get(), s);
+                    break;
+                case ContextIcon::AdminShield:
+                    m_d2dContext->DrawRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(c.x - 4.5f, c.y - 5.0f, c.x + 4.5f, c.y + 3.2f), 2.8f, 2.8f), ib.Get(), s);
+                    m_d2dContext->DrawLine(D2D1::Point2F(c.x, c.y + 3.2f), D2D1::Point2F(c.x, c.y + 5.5f), ib.Get(), s);
+                    break;
+                default:
+                    m_d2dContext->FillEllipse(D2D1::Ellipse(c, 3.0f, 3.0f), ib.Get());
+                    break;
+                }
+            };
+
+            const int orbCount = static_cast<int>(m_orbitalItems.size());
+            const float btnR = static_cast<float>(m_orbitalGeom.buttonRadiusDip);
+            const D2D1_COLOR_F dangerCol = tc.isLightText ? Argb(255, 248, 130, 130) : Argb(255, 200, 38, 38);
+            for (int k = 0; k < orbCount; ++k)
+            {
+                const auto& item = m_orbitalItems[static_cast<size_t>(k)];
+                const PointD bcDip = ComputeOrbitalButtonCenter(m_orbitalGeom, k, orbCount);
+                const D2D1_POINT_2F bc{ static_cast<float>(bcDip.x), static_cast<float>(bcDip.y) };
+                const bool hov = (k == m_orbitalHoveredIndex);
+                const D2D1_COLOR_F btnFill = hov
+                    ? (item.isDanger ? Argb(240, 220, 38, 38) : tc.accent)
+                    : (tc.isLightText ? Argb(135, 42, 44, 54) : Argb(145, 212, 216, 224));
+                if (auto bb = mkBrush(btnFill))
+                    m_d2dContext->FillEllipse(D2D1::Ellipse(bc, hov ? btnR + 1.5f : btnR, hov ? btnR + 1.5f : btnR), bb.Get());
+                if (hov)
+                {
+                    if (auto br = mkBrush(tc.hoverRim))
+                        m_d2dContext->DrawEllipse(D2D1::Ellipse(bc, btnR + 1.5f, btnR + 1.5f), br.Get(), 1.15f);
+                }
+                const D2D1_COLOR_F iconCol = hov
+                    ? Argb(255, 255, 255, 255)
+                    : (item.isDanger ? dangerCol : tc.textColor);
+                drawOrbIcon(item.icon, bc, iconCol);
+            }
+        }
+
+        // 5. Actively dragged slot icon drawn LAST on top of both the ring and center pill (zero clipping/occlusion)
+        if (m_reorderActive && m_reorderCurrentIndex >= 0 && m_reorderCurrentIndex < slotCount)
+        {
+            const RingSlot& dragSlot = m_visibleSlots[static_cast<size_t>(m_reorderCurrentIndex)];
+            double ddx = m_reorderCursorDip.x - kCenterDip;
+            double ddy = m_reorderCursorDip.y - kCenterDip;
+            const double maxDragR = geom.outerRadius + 24.0;
+            const double curDist = std::hypot(ddx, ddy);
+            if (curDist > maxDragR && curDist > 0.001)
+            {
+                ddx *= (maxDragR / curDist);
+                ddy *= (maxDragR / curDist);
+            }
+            const D2D1_POINT_2F dc{ static_cast<float>(kCenterDip + ddx), static_cast<float>(kCenterDip + ddy) };
+            constexpr float kDragScale = 1.18f;
+            const float dragHaloR = static_cast<float>(geom.iconSize * 0.72) * (kDragScale / static_cast<float>(kSelectedSlotScale));
+
+            if (auto b = mkBrush(tc.slotSelectedFill))
+                m_d2dContext->FillEllipse(D2D1::Ellipse(dc, dragHaloR, dragHaloR), b.Get());
+            if (auto b = mkBrush(tc.accent))
+                m_d2dContext->DrawEllipse(D2D1::Ellipse(dc, dragHaloR, dragHaloR), b.Get(), 1.25f);
+
+            if (dragSlot.iconBitmap)
+            {
+                if (auto bmp = GetOrCreateD2DBitmap(dragSlot.iconBitmap.Get()))
+                {
+                    const float iconSizeDip = static_cast<float>(geom.iconSize * 0.92) * kDragScale;
+                    const IconRectF ir = ComputeCrispIconDestRectDip(dc.x, dc.y, iconSizeDip, dpiScale, false);
+                    const D2D1_RECT_F dst = D2D1::RectF(ir.left, ir.top, ir.right, ir.bottom);
+                    m_d2dContext->DrawBitmap(
+                        bmp.Get(), &dst, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+                }
+            }
+            else if (m_glyphFormat && !dragSlot.label.empty())
+            {
+                const std::wstring glyph(1, static_cast<wchar_t>(towupper(dragSlot.label[0])));
+                if (auto b = mkBrush(tc.textColor))
+                {
+                    m_d2dContext->DrawTextW(glyph.c_str(), 1, m_glyphFormat.Get(),
+                        D2D1::RectF(dc.x - dragHaloR, dc.y - dragHaloR, dc.x + dragHaloR, dc.y + dragHaloR), b.Get());
+                }
+            }
+        }
+
         const HRESULT endHr = m_d2dContext->EndDraw();
         m_d2dContext->SetTarget(nullptr);
         if (endHr == D2DERR_RECREATE_TARGET)
@@ -3072,6 +3475,419 @@ namespace winrings
         if (RingProfileConfig* p = m_config.FindProfile(m_activeProfileId))
             return p->pinnedSlots;
         return m_config.pinnedSlots;
+    }
+
+    namespace
+    {
+        enum MenuCmd : UINT
+        {
+            CmdNewWindow = 200,
+            CmdMinAll = 201,
+            CmdEndTask = 202,
+            CmdCloseAll = 203,
+            CmdOpenLocation = 204,
+            CmdShowInExplorer = 205,
+            CmdTogglePin = 206,
+            CmdEmptyRecycleBin = 207,
+            CmdRunAsAdmin = 209,
+            CmdToggleRunAsAdmin = 211,
+            CmdMoveToSearchOnly = 212,
+            CmdAddToSearchOnly = 213,
+            CmdPinFromSearch = 214,
+            CmdRemoveFromSearch = 215,
+            CmdSearchOpen = 216,
+            CmdSearchRunAsAdmin = 217,
+            CmdSearchOpenLocation = 218,
+            CmdSearchTogglePin = 219,
+            CmdNewCollection = 300,
+            CmdToggleTopBar = 301,
+            CmdSettings = 302,
+            CmdExit = 303,
+            CmdToggleMediaIsland = 304
+        };
+
+        void BuildSlotContextItems(
+            const RingSlot& targetSlot,
+            const PinnedSlotConfig* pinnedCfg,
+            bool includeSeparators,
+            std::vector<ContextFlyoutItem>& items)
+        {
+            auto addSep = [&]() {
+                if (includeSeparators && !items.empty() && !items.back().isSeparator)
+                    items.push_back(ContextFlyoutItem{ 0, L"", ContextIcon::None, true, false });
+            };
+
+            if (targetSlot.kind == SlotKind::App)
+            {
+                items.push_back(ContextFlyoutItem{ CmdNewWindow, L"New window", ContextIcon::NewWindow, false, false });
+                if (CanRunAsAdminTarget(targetSlot.kind, targetSlot.pathOrUrl) &&
+                    targetSlot.pathOrUrl.rfind(L"shell:", 0) != 0)
+                {
+                    items.push_back(ContextFlyoutItem{ CmdRunAsAdmin, L"Run as administrator", ContextIcon::AdminShield, false, false });
+                }
+                if (!targetSlot.windows.empty())
+                {
+                    items.push_back(ContextFlyoutItem{ CmdMinAll, targetSlot.windows.size() > 1 ? L"Minimize all" : L"Minimize window", ContextIcon::WindowDot, false, false });
+                    items.push_back(ContextFlyoutItem{ CmdEndTask, L"End task", ContextIcon::EndTask, false, true });
+                    items.push_back(ContextFlyoutItem{ CmdCloseAll, targetSlot.windows.size() > 1 ? L"Close all windows" : L"Close window", ContextIcon::CloseWindow, false, false });
+                }
+                if (!targetSlot.pathOrUrl.empty())
+                {
+                    addSep();
+                    const std::wstring lowTgt = ToLowerFold(targetSlot.pathOrUrl);
+                    const bool isLocalTarget =
+                        lowTgt.rfind(L"http://", 0) != 0 &&
+                        lowTgt.rfind(L"https://", 0) != 0 &&
+                        lowTgt.rfind(L"shell:", 0) != 0 &&
+                        lowTgt.rfind(L"ms-settings:", 0) != 0 &&
+                        lowTgt.rfind(L"winrings://", 0) != 0;
+                    if (isLocalTarget)
+                        items.push_back(ContextFlyoutItem{ CmdOpenLocation, L"Open file location", ContextIcon::Folder, false, false });
+                    items.push_back(ContextFlyoutItem{
+                        CmdTogglePin,
+                        targetSlot.isPinned ? L"Unpin from ring" : L"Pin to ring",
+                        targetSlot.isPinned ? ContextIcon::Unpin : ContextIcon::Pin,
+                        false, false
+                    });
+                    items.push_back(ContextFlyoutItem{
+                        targetSlot.isPinned ? CmdMoveToSearchOnly : CmdAddToSearchOnly,
+                        targetSlot.isPinned ? L"Hide from ring (search only)" : L"Add to search only",
+                        ContextIcon::Search,
+                        false, false
+                    });
+                }
+            }
+            else if (targetSlot.kind == SlotKind::File || targetSlot.kind == SlotKind::Folder || targetSlot.kind == SlotKind::Script)
+            {
+                if (!targetSlot.windows.empty())
+                {
+                    items.push_back(ContextFlyoutItem{ CmdCloseAll, targetSlot.windows.size() > 1 ? L"Close all windows" : L"Close window", ContextIcon::CloseWindow, false, false });
+                    addSep();
+                }
+                items.push_back(ContextFlyoutItem{ CmdShowInExplorer, L"Show in Explorer", ContextIcon::Folder, false, false });
+                if (targetSlot.isPinned)
+                {
+                    items.push_back(ContextFlyoutItem{ CmdTogglePin, L"Unpin from ring", ContextIcon::Unpin, false, false });
+                    items.push_back(ContextFlyoutItem{ CmdMoveToSearchOnly, L"Hide from ring (search only)", ContextIcon::Search, false, false });
+                }
+            }
+            else if (targetSlot.kind == SlotKind::RecycleBin)
+            {
+                items.push_back(ContextFlyoutItem{ CmdEmptyRecycleBin, L"Empty Recycle Bin", ContextIcon::Trash, false, false });
+            }
+            else if (targetSlot.isPinned)
+            {
+                items.push_back(ContextFlyoutItem{ CmdTogglePin, L"Unpin from ring", ContextIcon::Unpin, false, false });
+                if (targetSlot.kind != SlotKind::Collection)
+                    items.push_back(ContextFlyoutItem{ CmdMoveToSearchOnly, L"Hide from ring (search only)", ContextIcon::Search, false, false });
+            }
+
+            if (targetSlot.isPinned && pinnedCfg && CanSlotToggleRunAsAdmin(pinnedCfg->kind, pinnedCfg->pathOrUrl))
+            {
+                addSep();
+                items.push_back(ContextFlyoutItem{
+                    CmdToggleRunAsAdmin,
+                    pinnedCfg->runAsAdmin ? L"Run normally (remove Admin)" : L"Run as administrator",
+                    ContextIcon::AdminShield,
+                    false, false
+                });
+            }
+        }
+    } // namespace
+
+    void RingOverlay::OpenOrbitalMenuForSlot(int slotIndex)
+    {
+        if (!m_isOpen || slotIndex < 0 || slotIndex >= static_cast<int>(m_visibleSlots.size()))
+            return;
+
+        ClearSubmenu();
+        m_orbitalTargetSlot = m_visibleSlots[static_cast<size_t>(slotIndex)];
+        const PinnedSlotConfig* pinnedCfg = nullptr;
+        if (m_orbitalTargetSlot.isPinned)
+        {
+            for (const auto& p : ActiveProfilePins())
+            {
+                if (p.id == m_orbitalTargetSlot.id)
+                {
+                    pinnedCfg = &p;
+                    break;
+                }
+            }
+        }
+
+        m_orbitalItems.clear();
+        BuildSlotContextItems(m_orbitalTargetSlot, pinnedCfg, false, m_orbitalItems);
+        if (m_orbitalItems.empty())
+            return;
+
+        const RingGeometry geom = ActiveGeometry();
+        const int slotCount = static_cast<int>(m_visibleSlots.size());
+        const double slotAngle = GetSlotAngle(slotIndex, slotCount);
+        const PointD slotCenter = GetSlotCenter(kCenterDip, kCenterDip, geom.ringRadius, slotIndex, slotCount);
+        m_orbitalGeom = ComputeOrbitalMenuGeometry(
+            slotCenter, slotAngle, geom.iconSize, static_cast<int>(m_orbitalItems.size()));
+
+        const bool wasAlreadyOpen = m_orbitalOpen;
+        m_orbitalOpen = true;
+        m_orbitalSlotIndex = slotIndex;
+        m_orbitalClosingSlotIndex = slotIndex;
+        if (!wasAlreadyOpen)
+            m_orbitalProgress = 0.0;
+        m_orbitalHoveredIndex = -1;
+        m_orbitalPressedIndex = -1;
+        m_selectedIndex = slotIndex;
+        if (slotIndex < static_cast<int>(m_slotScales.size()))
+            m_slotScales[static_cast<size_t>(slotIndex)] = kSelectedSlotScale;
+
+        EnsureAnimTimerRunning();
+        UpdateOverlayHitRegion();
+        Render();
+    }
+
+    void RingOverlay::CloseOrbitalMenu(bool immediate)
+    {
+        const bool wasActive = m_orbitalOpen || m_orbitalProgress > 0.001 || m_orbitalClosingSlotIndex >= 0;
+        m_orbitalOpen = false;
+        m_orbitalHoveredIndex = -1;
+        m_orbitalPressedIndex = -1;
+
+        if (immediate)
+        {
+            m_orbitalProgress = 0.0;
+            m_orbitalSlotIndex = -1;
+            m_orbitalClosingSlotIndex = -1;
+            m_orbitalItems.clear();
+        }
+        else if (m_orbitalProgress > 0.001 && m_isOpen)
+        {
+            EnsureAnimTimerRunning();
+        }
+        else
+        {
+            m_orbitalProgress = 0.0;
+            m_orbitalSlotIndex = -1;
+            m_orbitalClosingSlotIndex = -1;
+            m_orbitalItems.clear();
+        }
+
+        if (wasActive && m_isOpen)
+        {
+            UpdateOverlayHitRegion();
+            Render();
+        }
+    }
+
+    void RingOverlay::ExecuteSlotContextCommand(UINT cmd, const RingSlot& actionSlot, bool isSearchSlot)
+    {
+        auto findPinnedConfig = [&](const std::wstring& slotId) -> PinnedSlotConfig* {
+            for (auto& p : ActiveProfilePins())
+            {
+                if (p.id == slotId)
+                    return &p;
+            }
+            return nullptr;
+        };
+        auto findHiddenPinConfig = [&](const std::wstring& slotId, const std::wstring& profileId, RingProfileConfig** outProfile = nullptr) -> PinnedSlotConfig* {
+            if (!profileId.empty())
+            {
+                if (RingProfileConfig* prof = m_config.FindProfile(profileId))
+                {
+                    for (auto& p : prof->pinnedSlots)
+                    {
+                        if (p.id == slotId)
+                        {
+                            if (outProfile)
+                                *outProfile = prof;
+                            return &p;
+                        }
+                    }
+                }
+            }
+            for (auto& prof : m_config.profiles)
+            {
+                for (auto& p : prof.pinnedSlots)
+                {
+                    if (p.id == slotId)
+                    {
+                        if (outProfile)
+                            *outProfile = &prof;
+                        return &p;
+                    }
+                }
+            }
+            return nullptr;
+        };
+        auto saveAndReload = [&]() {
+            m_config.PullFromDefaultProfileMirror();
+            if (m_callbacks.saveAndReloadConfig)
+                m_callbacks.saveAndReloadConfig(m_config);
+        };
+        auto addHiddenPinUnique = [&](PinnedSlotConfig entry) {
+            entry.hiddenFromRing = true;
+            const std::wstring newKey = CanonicalSearchKey(SlotModel::ExpandEnv(entry.pathOrUrl));
+            if (!newKey.empty())
+            {
+                for (auto& existing : ActiveProfilePins())
+                {
+                    if (CanonicalSearchKey(SlotModel::ExpandEnv(existing.pathOrUrl)) == newKey)
+                    {
+                        existing.hiddenFromRing = true;
+                        return;
+                    }
+                }
+            }
+            ActiveProfilePins().push_back(std::move(entry));
+        };
+
+        PinnedSlotConfig* editableCfg = (isSearchSlot && actionSlot.isHiddenPin)
+            ? findHiddenPinConfig(actionSlot.id, actionSlot.sourceProfileId)
+            : findPinnedConfig(actionSlot.id);
+
+        switch (cmd)
+        {
+        case CmdNewWindow:
+            Dismiss();
+            if (m_tracker)
+                m_tracker->ArmLaunchForegroundPromotion(3500);
+            SlotModel::LaunchPathOrUrl(actionSlot.pathOrUrl, actionSlot.arguments, actionSlot.runAsAdmin);
+            break;
+        case CmdRunAsAdmin:
+            Dismiss();
+            if (!actionSlot.pathOrUrl.empty())
+                SlotModel::LaunchRunAsAdmin(actionSlot.pathOrUrl);
+            break;
+        case CmdMinAll:
+            for (const auto& w : actionSlot.windows) WindowTracker::MinimizeWindow(w.hwnd);
+            Dismiss();
+            break;
+        case CmdEndTask:
+            Dismiss();
+            WindowTracker::EndTaskForWindows(actionSlot.windows);
+            break;
+        case CmdCloseAll:
+            for (const auto& w : actionSlot.windows) WindowTracker::CloseWindow(w.hwnd);
+            Dismiss();
+            break;
+        case CmdOpenLocation:
+        case CmdShowInExplorer:
+            Dismiss();
+            SlotModel::RevealInExplorer(actionSlot.pathOrUrl);
+            break;
+        case CmdEmptyRecycleBin:
+            Dismiss();
+            SlotModel::EmptyRecycleBin(nullptr);
+            break;
+        case CmdTogglePin:
+        {
+            auto& pins = ActiveProfilePins();
+            if (actionSlot.isPinned)
+            {
+                pins.erase(
+                    std::remove_if(pins.begin(), pins.end(),
+                        [&](const PinnedSlotConfig& p) { return p.id == actionSlot.id; }),
+                    pins.end());
+            }
+            else if (!actionSlot.pathOrUrl.empty())
+            {
+                PinnedSlotConfig p;
+                p.id = L"pin-" + std::to_wstring(GetTickCount64());
+                p.kind = SlotKind::App;
+                p.label = actionSlot.label;
+                p.pathOrUrl = actionSlot.pathOrUrl;
+                pins.push_back(std::move(p));
+            }
+            saveAndReload();
+            break;
+        }
+        case CmdMoveToSearchOnly:
+            if (PinnedSlotConfig* pCfg = findPinnedConfig(actionSlot.id))
+            {
+                pCfg->hiddenFromRing = true;
+                saveAndReload();
+            }
+            break;
+        case CmdAddToSearchOnly:
+            if (!actionSlot.pathOrUrl.empty())
+            {
+                PinnedSlotConfig s;
+                s.id = L"pin-" + std::to_wstring(GetTickCount64());
+                s.kind = actionSlot.kind;
+                s.label = actionSlot.label;
+                s.pathOrUrl = actionSlot.pathOrUrl;
+                s.runAsAdmin = actionSlot.runAsAdmin;
+                s.arguments = actionSlot.arguments;
+                s.hiddenFromRing = true;
+                addHiddenPinUnique(std::move(s));
+                saveAndReload();
+            }
+            break;
+        case CmdPinFromSearch:
+            if (actionSlot.isHiddenPin)
+            {
+                RingProfileConfig* ownerProf = nullptr;
+                if (PinnedSlotConfig* sCfg = findHiddenPinConfig(actionSlot.id, actionSlot.sourceProfileId, &ownerProf))
+                {
+                    sCfg->hiddenFromRing = false;
+                    auto& activePins = ActiveProfilePins();
+                    if (ownerProf && &ownerProf->pinnedSlots != &activePins)
+                    {
+                        PinnedSlotConfig moved = *sCfg;
+                        auto& ownerPins = ownerProf->pinnedSlots;
+                        ownerPins.erase(
+                            std::remove_if(ownerPins.begin(), ownerPins.end(),
+                                [&](const PinnedSlotConfig& p) { return p.id == actionSlot.id; }),
+                            ownerPins.end());
+                        activePins.push_back(std::move(moved));
+                    }
+                    saveAndReload();
+                }
+            }
+            else if (!actionSlot.pathOrUrl.empty())
+            {
+                PinnedSlotConfig p;
+                p.id = L"pin-" + std::to_wstring(GetTickCount64());
+                p.kind = actionSlot.kind;
+                p.label = actionSlot.label;
+                p.pathOrUrl = actionSlot.pathOrUrl;
+                p.runAsAdmin = actionSlot.runAsAdmin;
+                p.hiddenFromRing = false;
+                ActiveProfilePins().push_back(std::move(p));
+                saveAndReload();
+            }
+            break;
+        case CmdRemoveFromSearch:
+            if (actionSlot.isHiddenPin)
+            {
+                RingProfileConfig* ownerProf = nullptr;
+                if (findHiddenPinConfig(actionSlot.id, actionSlot.sourceProfileId, &ownerProf) && ownerProf)
+                {
+                    auto& pins = ownerProf->pinnedSlots;
+                    pins.erase(
+                        std::remove_if(pins.begin(), pins.end(),
+                            [&](const PinnedSlotConfig& s) { return s.id == actionSlot.id; }),
+                        pins.end());
+                    saveAndReload();
+                }
+            }
+            break;
+        case CmdToggleRunAsAdmin:
+            if (editableCfg)
+            {
+                editableCfg->runAsAdmin = !editableCfg->runAsAdmin;
+                saveAndReload();
+            }
+            break;
+        case CmdSettings:
+            Dismiss();
+            if (m_tracker)
+                m_tracker->ArmLaunchForegroundPromotion(3500);
+            if (m_callbacks.openSettings) m_callbacks.openSettings();
+            break;
+        case CmdExit:
+            Dismiss();
+            if (m_callbacks.onExitRequested) m_callbacks.onExitRequested();
+            break;
+        }
     }
 
     void RingOverlay::ShowContextMenuAt(POINT initialScreenPt)
@@ -3119,50 +3935,13 @@ namespace winrings
                     ClearSubmenu();
             }
 
-            enum MenuCmd : UINT
-            {
-                CmdWinBase = 100,
-                CmdNewWindow = 200,
-                CmdMinAll = 201,
-                CmdEndTask = 202,
-                CmdCloseAll = 203,
-                CmdCloseSubWindow = 204,
-                CmdOpenLocation = 205,
-                CmdShowInExplorer = 206,
-                CmdTogglePin = 207,
-                CmdEmptyRecycleBin = 208,
-                CmdRunAsAdmin = 209,
-                CmdToggleRunAsAdmin = 211,
-                CmdMoveToSearchOnly = 212,
-                CmdAddToSearchOnly = 213,
-                CmdPinFromSearch = 214,
-                CmdRemoveFromSearch = 215,
-                CmdSearchOpen = 216,
-                CmdSearchRunAsAdmin = 217,
-                CmdSearchOpenLocation = 218,
-                CmdSearchTogglePin = 219,
-                CmdNewCollection = 300,
-                CmdToggleTopBar = 301,
-                CmdSettings = 302,
-                CmdExit = 303,
-                CmdToggleMediaIsland = 304
-            };
-
             std::vector<ContextFlyoutItem> items;
             auto addSep = [&]() {
                 if (!items.empty() && !items.back().isSeparator)
                     items.push_back(ContextFlyoutItem{ 0, L"", ContextIcon::None, true, false });
             };
 
-            auto findPinnedConfig = [&](const std::wstring& slotId) -> PinnedSlotConfig* {
-                for (auto& p : ActiveProfilePins())
-                {
-                    if (p.id == slotId)
-                        return &p;
-                }
-                return nullptr;
-            };
-            auto findHiddenPinConfig = [&](const std::wstring& slotId, const std::wstring& profileId, RingProfileConfig** outProfile = nullptr) -> PinnedSlotConfig* {
+            auto findHiddenPinConfig = [&](const std::wstring& slotId, const std::wstring& profileId) -> PinnedSlotConfig* {
                 if (!profileId.empty())
                 {
                     if (RingProfileConfig* prof = m_config.FindProfile(profileId))
@@ -3170,11 +3949,7 @@ namespace winrings
                         for (auto& p : prof->pinnedSlots)
                         {
                             if (p.id == slotId)
-                            {
-                                if (outProfile)
-                                    *outProfile = prof;
                                 return &p;
-                            }
                         }
                     }
                 }
@@ -3183,26 +3958,10 @@ namespace winrings
                     for (auto& p : prof.pinnedSlots)
                     {
                         if (p.id == slotId)
-                        {
-                            if (outProfile)
-                                *outProfile = &prof;
                             return &p;
-                        }
                     }
                 }
                 return nullptr;
-            };
-            auto appendAlwaysAdminToggle = [&](const PinnedSlotConfig* cfg) {
-                if (cfg && CanSlotToggleRunAsAdmin(cfg->kind, cfg->pathOrUrl))
-                {
-                    addSep();
-                    items.push_back(ContextFlyoutItem{
-                        CmdToggleRunAsAdmin,
-                        L"Always Run as Administrator",
-                        ContextIcon::AdminShield,
-                        false, false, cfg->runAsAdmin
-                    });
-                }
             };
 
             int clickedSlotIdx = -1;
@@ -3232,12 +3991,17 @@ namespace winrings
                 }
             }
 
-            RingSlot targetSlot;
-            DWORD targetPid = 0;
-            std::wstring adminTarget;
             std::wstring searchPinPath;
             int existingSearchPinIdx = -1;
             const bool hasSlot = !hasSearchSlot && (clickedSlotIdx >= 0 && clickedSlotIdx < static_cast<int>(m_visibleSlots.size()));
+            if (hasSlot)
+            {
+                m_contextMenuOpen = false;
+                m_pendingContextMenu = false;
+                OpenOrbitalMenuForSlot(clickedSlotIdx);
+                return;
+            }
+
             if (hasSearchSlot)
             {
                 std::wstring lnkTarget;
@@ -3258,7 +4022,19 @@ namespace winrings
                 if (targetSearchSlot.isHiddenPin)
                 {
                     items.push_back(ContextFlyoutItem{ CmdPinFromSearch, L"Show on Ring (Unhide)", ContextIcon::Pin, false, false });
-                    appendAlwaysAdminToggle(findHiddenPinConfig(targetSearchSlot.id, targetSearchSlot.sourceProfileId));
+                    if (PinnedSlotConfig* cfg = findHiddenPinConfig(targetSearchSlot.id, targetSearchSlot.sourceProfileId))
+                    {
+                        if (CanSlotToggleRunAsAdmin(cfg->kind, cfg->pathOrUrl))
+                        {
+                            addSep();
+                            items.push_back(ContextFlyoutItem{
+                                CmdToggleRunAsAdmin,
+                                L"Always Run as Administrator",
+                                ContextIcon::AdminShield,
+                                false, false, cfg->runAsAdmin
+                            });
+                        }
+                    }
                     addSep();
                     items.push_back(ContextFlyoutItem{ CmdRemoveFromSearch, L"Remove from Profile", ContextIcon::Trash, false, true });
                 }
@@ -3275,116 +4051,6 @@ namespace winrings
                     });
                 }
             }
-            else if (hasSlot)
-            {
-                targetSlot = m_visibleSlots[static_cast<size_t>(clickedSlotIdx)];
-                const HWND actionWinHwnd = hoveredWinHwnd
-                    ? hoveredWinHwnd
-                    : (!targetSlot.windows.empty() ? targetSlot.windows[0].hwnd : nullptr);
-                if (actionWinHwnd && IsWindow(actionWinHwnd))
-                    GetWindowThreadProcessId(actionWinHwnd, &targetPid);
-
-                if (CanRunAsAdminTarget(targetSlot.kind, targetSlot.pathOrUrl) &&
-                    targetSlot.pathOrUrl.rfind(L"shell:", 0) != 0 &&
-                    (targetSlot.pathOrUrl.find(L'\\') != std::wstring::npos ||
-                     targetSlot.pathOrUrl.find(L'/') != std::wstring::npos))
-                {
-                    adminTarget = targetSlot.pathOrUrl;
-                }
-                else if (targetSlot.kind == SlotKind::App && targetSlot.pathOrUrl.empty() &&
-                         targetPid != 0 && targetPid != GetCurrentProcessId())
-                {
-                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
-                    if (hProc)
-                    {
-                        wchar_t exeBuf[MAX_PATH * 2]{};
-                        DWORD len = _countof(exeBuf);
-                        if (QueryFullProcessImageNameW(hProc, 0, exeBuf, &len) && len > 0)
-                            adminTarget.assign(exeBuf, len);
-                        CloseHandle(hProc);
-                    }
-                }
-
-                if (!targetSlot.windows.empty())
-                {
-                    const size_t limit = (std::min)(targetSlot.windows.size(), size_t{ 9 });
-                    for (size_t i = 0; i < limit; ++i)
-                        items.push_back(ContextFlyoutItem{ CmdWinBase + static_cast<UINT>(i), targetSlot.windows[i].title, ContextIcon::WindowDot, false, false });
-                    addSep();
-                }
-
-                if (targetSlot.kind == SlotKind::App)
-                {
-                    items.push_back(ContextFlyoutItem{ CmdNewWindow, L"New Window", ContextIcon::NewWindow, false, false });
-                    if (!adminTarget.empty())
-                        items.push_back(ContextFlyoutItem{ CmdRunAsAdmin, L"Run as Administrator", ContextIcon::AdminShield, false, false });
-                    if (!targetSlot.windows.empty())
-                    {
-                        items.push_back(ContextFlyoutItem{ CmdMinAll, targetSlot.windows.size() > 1 ? L"Minimize All" : L"Minimize Window", ContextIcon::WindowDot, false, false });
-                        if (hoveredWinHwnd)
-                            items.push_back(ContextFlyoutItem{ CmdCloseSubWindow, L"Close Window", ContextIcon::CloseWindow, false, false });
-                        if (!hoveredWinHwnd || targetSlot.windows.size() > 1)
-                            items.push_back(ContextFlyoutItem{ CmdCloseAll, targetSlot.windows.size() > 1 ? L"Close All" : L"Close Window", ContextIcon::CloseWindow, false, false });
-                        if (targetPid != 0 && targetPid != GetCurrentProcessId())
-                            items.push_back(ContextFlyoutItem{ CmdEndTask, L"End Task", ContextIcon::EndTask, false, true });
-                    }
-                    if (!targetSlot.pathOrUrl.empty())
-                    {
-                        addSep();
-                        if (IsLocalShellRevealTarget(targetSlot.pathOrUrl))
-                            items.push_back(ContextFlyoutItem{ CmdOpenLocation, L"Open File Location", ContextIcon::Folder, false, false });
-                        items.push_back(ContextFlyoutItem{
-                            CmdTogglePin,
-                            targetSlot.isPinned ? L"Unpin from Ring" : L"Pin to Ring",
-                            targetSlot.isPinned ? ContextIcon::Unpin : ContextIcon::Pin,
-                            false, false
-                        });
-                        if (targetSlot.pathOrUrl.rfind(L"winrings://", 0) != 0)
-                        {
-                            items.push_back(ContextFlyoutItem{
-                                targetSlot.isPinned ? CmdMoveToSearchOnly : CmdAddToSearchOnly,
-                                targetSlot.isPinned ? L"Hide from Ring" : L"Add to Search Only",
-                                ContextIcon::Search,
-                                false, false
-                            });
-                        }
-                    }
-                }
-                else if (targetSlot.kind == SlotKind::File || targetSlot.kind == SlotKind::Folder || targetSlot.kind == SlotKind::Script)
-                {
-                    if (hoveredWinHwnd)
-                        items.push_back(ContextFlyoutItem{ CmdCloseSubWindow, L"Close Window", ContextIcon::CloseWindow, false, false });
-                    if (!targetSlot.windows.empty() && (!hoveredWinHwnd || targetSlot.windows.size() > 1))
-                    {
-                        items.push_back(ContextFlyoutItem{ CmdCloseAll, targetSlot.windows.size() > 1 ? L"Close All" : L"Close Window", ContextIcon::CloseWindow, false, false });
-                    }
-                    if (!adminTarget.empty())
-                        items.push_back(ContextFlyoutItem{ CmdRunAsAdmin, L"Run as Administrator", ContextIcon::AdminShield, false, false });
-                    if (IsLocalShellRevealTarget(targetSlot.pathOrUrl))
-                        items.push_back(ContextFlyoutItem{ CmdShowInExplorer, L"Show in Explorer", ContextIcon::Folder, false, false });
-                    if (targetPid != 0 && targetPid != GetCurrentProcessId())
-                        items.push_back(ContextFlyoutItem{ CmdEndTask, L"End Task", ContextIcon::EndTask, false, true });
-                    if (targetSlot.isPinned)
-                    {
-                        addSep();
-                        items.push_back(ContextFlyoutItem{ CmdTogglePin, L"Unpin from Ring", ContextIcon::Unpin, false, false });
-                        items.push_back(ContextFlyoutItem{ CmdMoveToSearchOnly, L"Hide from Ring", ContextIcon::Search, false, false });
-                    }
-                }
-                else if (targetSlot.kind == SlotKind::RecycleBin)
-                {
-                    items.push_back(ContextFlyoutItem{ CmdEmptyRecycleBin, L"Empty Recycle Bin", ContextIcon::Trash, false, false });
-                }
-                else if (targetSlot.isPinned)
-                {
-                    items.push_back(ContextFlyoutItem{ CmdTogglePin, L"Unpin from Ring", ContextIcon::Unpin, false, false });
-                    if (targetSlot.kind != SlotKind::Collection)
-                        items.push_back(ContextFlyoutItem{ CmdMoveToSearchOnly, L"Hide from Ring", ContextIcon::Search, false, false });
-                }
-
-                if (targetSlot.isPinned)
-                    appendAlwaysAdminToggle(findPinnedConfig(targetSlot.id));
-            }
             else
             {
                 items.push_back(ContextFlyoutItem{ CmdNewCollection, L"New Collection...", ContextIcon::Folder, false, false });
@@ -3395,7 +4061,25 @@ namespace winrings
                 items.push_back(ContextFlyoutItem{ CmdExit, L"Exit WinRings", ContextIcon::Exit, false, true });
             }
 
-            const UINT cmd = ShowContextFlyout(m_instance, m_hwnd, screenPt, items);
+            ContextFlyoutPlacement placement{};
+            if (hasSearchSlot)
+            {
+                POINT ringCenterScreen{
+                    static_cast<LONG>(std::lround(kCenterDip * m_dpiScale)),
+                    static_cast<LONG>(std::lround(kCenterDip * m_dpiScale))
+                };
+                ClientToScreen(m_hwnd, &ringCenterScreen);
+                const RingGeometry geom = ActiveGeometry();
+                placement.avoidRingCircle = true;
+                placement.ringCenterScreenPx = ringCenterScreen;
+                const double arcOuterDip = (m_submenuArcLayout.arcRadius > 0.0)
+                    ? (m_submenuArcLayout.arcRadius + m_submenuArcLayout.trackWidthDip * 0.5)
+                    : geom.outerRadius;
+                placement.ringOuterRadiusPx = static_cast<int>(std::lround(arcOuterDip * m_dpiScale));
+                placement.outwardAngleRad = std::atan2(localDip.y - kCenterDip, localDip.x - kCenterDip);
+            }
+
+            const UINT cmd = ShowContextFlyout(m_instance, m_hwnd, screenPt, items, &placement);
             if (!m_isOpen)
             {
                 m_contextMenuOpen = false;
@@ -3418,72 +4102,26 @@ namespace winrings
             m_contextMenuOpen = false;
             m_pendingContextMenu = false;
             UpdateOverlayHitRegion();
-
-            if (hasSlot && cmd >= CmdWinBase && cmd < CmdWinBase + 9)
+            if (cmd == CmdSearchOpen)
             {
-                const size_t idx = cmd - CmdWinBase;
-                if (idx < targetSlot.windows.size() && m_tracker)
-                {
-                    const HWND winHwnd = targetSlot.windows[idx].hwnd;
-                    Dismiss();
-                    m_tracker->ActivateWindow(winHwnd, false, m_config.pointerFollow);
-                }
-                return;
-            }
-
-            const RingSlot& actionSlot = hasSearchSlot ? targetSearchSlot : targetSlot;
-            PinnedSlotConfig* editableCfg = (hasSearchSlot && targetSearchSlot.isHiddenPin)
-                ? findHiddenPinConfig(actionSlot.id, targetSearchSlot.sourceProfileId)
-                : findPinnedConfig(actionSlot.id);
-            auto saveAndReload = [&]() {
-                m_config.PullFromDefaultProfileMirror();
-                if (m_callbacks.saveAndReloadConfig)
-                    m_callbacks.saveAndReloadConfig(m_config);
-            };
-            auto addHiddenPinUnique = [&](PinnedSlotConfig entry) {
-                entry.hiddenFromRing = true;
-                const std::wstring newKey = CanonicalSearchKey(SlotModel::ExpandEnv(entry.pathOrUrl));
-                if (!newKey.empty())
-                {
-                    for (auto& existing : ActiveProfilePins())
-                    {
-                        if (CanonicalSearchKey(SlotModel::ExpandEnv(existing.pathOrUrl)) == newKey)
-                        {
-                            existing.hiddenFromRing = true;
-                            return;
-                        }
-                    }
-                }
-                ActiveProfilePins().push_back(std::move(entry));
-            };
-
-            switch (cmd)
-            {
-            case CmdNewWindow:
                 Dismiss();
-                SlotModel::LaunchPathOrUrl(actionSlot.pathOrUrl, actionSlot.arguments, actionSlot.runAsAdmin);
-                break;
-            case CmdRunAsAdmin:
-                Dismiss();
-                if (!adminTarget.empty())
-                    SlotModel::LaunchRunAsAdmin(adminTarget);
-                break;
-            case CmdSearchOpen:
-                Dismiss();
+                if (m_tracker) m_tracker->ArmLaunchForegroundPromotion(3500);
                 if (!targetSearchSlot.pathOrUrl.empty())
                     SlotModel::LaunchPathOrUrl(targetSearchSlot.pathOrUrl, targetSearchSlot.arguments, targetSearchSlot.runAsAdmin);
-                break;
-            case CmdSearchRunAsAdmin:
+            }
+            else if (cmd == CmdSearchRunAsAdmin)
+            {
                 Dismiss();
                 if (!targetSearchSlot.pathOrUrl.empty())
                     SlotModel::LaunchRunAsAdmin(targetSearchSlot.pathOrUrl);
-                break;
-            case CmdSearchOpenLocation:
+            }
+            else if (cmd == CmdSearchOpenLocation)
+            {
                 Dismiss();
                 if (!targetSearchSlot.pathOrUrl.empty())
                     SlotModel::RevealInExplorer(targetSearchSlot.pathOrUrl);
-                break;
-            case CmdSearchTogglePin:
+            }
+            else if (cmd == CmdSearchTogglePin)
             {
                 auto& pins = ActiveProfilePins();
                 const bool currentlyPinnedVisible = (existingSearchPinIdx >= 0 &&
@@ -3508,127 +4146,11 @@ namespace winrings
                     p.hiddenFromRing = false;
                     pins.push_back(std::move(p));
                 }
-                saveAndReload();
-                break;
+                m_config.PullFromDefaultProfileMirror();
+                if (m_callbacks.saveAndReloadConfig)
+                    m_callbacks.saveAndReloadConfig(m_config);
             }
-            case CmdMinAll:
-                for (const auto& w : targetSlot.windows) WindowTracker::MinimizeWindow(w.hwnd);
-                Dismiss();
-                break;
-            case CmdCloseSubWindow:
-                if (hoveredWinHwnd)
-                    WindowTracker::CloseWindow(hoveredWinHwnd);
-                Dismiss();
-                break;
-            case CmdCloseAll:
-                for (const auto& w : targetSlot.windows) WindowTracker::CloseWindow(w.hwnd);
-                Dismiss();
-                break;
-            case CmdEndTask:
-                Dismiss();
-                if (!targetSlot.windows.empty())
-                    WindowTracker::EndTaskForWindows(targetSlot.windows);
-                else if (targetPid != 0 && targetPid != GetCurrentProcessId())
-                    WindowTracker::TerminateProcessByPid(targetPid);
-                break;
-            case CmdOpenLocation:
-            case CmdShowInExplorer:
-                Dismiss();
-                SlotModel::RevealInExplorer(actionSlot.pathOrUrl);
-                break;
-            case CmdEmptyRecycleBin:
-                Dismiss();
-                SlotModel::EmptyRecycleBin(nullptr);
-                break;
-            case CmdTogglePin:
-            {
-                auto& pins = ActiveProfilePins();
-                if (targetSlot.isPinned)
-                {
-                    pins.erase(
-                        std::remove_if(pins.begin(), pins.end(),
-                            [&](const PinnedSlotConfig& p) { return p.id == targetSlot.id; }),
-                        pins.end());
-                }
-                else if (!targetSlot.pathOrUrl.empty())
-                {
-                    PinnedSlotConfig p;
-                    p.id = L"pin-" + std::to_wstring(GetTickCount64());
-                    p.kind = SlotKind::App;
-                    p.label = targetSlot.label;
-                    p.pathOrUrl = targetSlot.pathOrUrl;
-                    pins.push_back(std::move(p));
-                }
-                saveAndReload();
-                break;
-            }
-            case CmdMoveToSearchOnly:
-                if (PinnedSlotConfig* pCfg = findPinnedConfig(targetSlot.id))
-                {
-                    pCfg->hiddenFromRing = true;
-                    saveAndReload();
-                }
-                break;
-            case CmdAddToSearchOnly:
-                if (!targetSlot.pathOrUrl.empty())
-                {
-                    PinnedSlotConfig s;
-                    s.id = L"pin-" + std::to_wstring(GetTickCount64());
-                    s.kind = targetSlot.kind;
-                    s.label = targetSlot.label;
-                    s.pathOrUrl = targetSlot.pathOrUrl;
-                    s.runAsAdmin = targetSlot.runAsAdmin;
-                    s.arguments = targetSlot.arguments;
-                    s.hiddenFromRing = true;
-                    addHiddenPinUnique(std::move(s));
-                    saveAndReload();
-                }
-                break;
-            case CmdPinFromSearch:
-                if (targetSearchSlot.isHiddenPin)
-                {
-                    RingProfileConfig* ownerProf = nullptr;
-                    if (PinnedSlotConfig* sCfg = findHiddenPinConfig(targetSearchSlot.id, targetSearchSlot.sourceProfileId, &ownerProf))
-                    {
-                        sCfg->hiddenFromRing = false;
-                        auto& activePins = ActiveProfilePins();
-                        if (ownerProf && &ownerProf->pinnedSlots != &activePins)
-                        {
-                            PinnedSlotConfig moved = *sCfg;
-                            auto& ownerPins = ownerProf->pinnedSlots;
-                            ownerPins.erase(
-                                std::remove_if(ownerPins.begin(), ownerPins.end(),
-                                    [&](const PinnedSlotConfig& p) { return p.id == targetSearchSlot.id; }),
-                                ownerPins.end());
-                            activePins.push_back(std::move(moved));
-                        }
-                        saveAndReload();
-                    }
-                }
-                break;
-            case CmdRemoveFromSearch:
-                if (targetSearchSlot.isHiddenPin)
-                {
-                    RingProfileConfig* ownerProf = nullptr;
-                    if (findHiddenPinConfig(targetSearchSlot.id, targetSearchSlot.sourceProfileId, &ownerProf) && ownerProf)
-                    {
-                        auto& pins = ownerProf->pinnedSlots;
-                        pins.erase(
-                            std::remove_if(pins.begin(), pins.end(),
-                                [&](const PinnedSlotConfig& s) { return s.id == targetSearchSlot.id; }),
-                            pins.end());
-                        saveAndReload();
-                    }
-                }
-                break;
-            case CmdToggleRunAsAdmin:
-                if (editableCfg)
-                {
-                    editableCfg->runAsAdmin = !editableCfg->runAsAdmin;
-                    saveAndReload();
-                }
-                break;
-            case CmdNewCollection:
+            else if (cmd == CmdNewCollection)
             {
                 auto& pins = ActiveProfilePins();
                 PinnedSlotConfig col;
@@ -3636,25 +4158,23 @@ namespace winrings
                 col.kind = SlotKind::Collection;
                 col.label = L"Collection " + std::to_wstring(pins.size() + 1);
                 pins.push_back(std::move(col));
-                saveAndReload();
-                break;
+                m_config.PullFromDefaultProfileMirror();
+                if (m_callbacks.saveAndReloadConfig)
+                    m_callbacks.saveAndReloadConfig(m_config);
             }
-            case CmdToggleTopBar:
+            else if (cmd == CmdToggleTopBar)
+            {
                 Dismiss();
                 if (m_callbacks.onToggleTopBarRequested) m_callbacks.onToggleTopBarRequested();
-                break;
-            case CmdToggleMediaIsland:
+            }
+            else if (cmd == CmdToggleMediaIsland)
+            {
                 Dismiss();
                 if (m_callbacks.onToggleMediaIslandRequested) m_callbacks.onToggleMediaIslandRequested();
-                break;
-            case CmdSettings:
-                Dismiss();
-                if (m_callbacks.openSettings) m_callbacks.openSettings();
-                break;
-            case CmdExit:
-                Dismiss();
-                if (m_callbacks.onExitRequested) m_callbacks.onExitRequested();
-                break;
+            }
+            else
+            {
+                ExecuteSlotContextCommand(cmd, targetSearchSlot, hasSearchSlot);
             }
             break;
         }
@@ -3727,10 +4247,14 @@ namespace winrings
         m_pressSlotIndex = -1;
         m_pressSubIndex = -1;
         m_pressStartTick = 0;
+        m_orbitalPressedIndex = -1;
+        m_pressOnCloseButton = false;
         m_reorderActive = false;
         m_reorderWasUnpinned = false;
         m_reorderFromIndex = -1;
         m_reorderCurrentIndex = -1;
+        if (m_hwnd && GetCapture() == m_hwnd)
+            ReleaseCapture();
         UpdateOverlayHitRegion();
         if (m_isOpen)
             Render();
@@ -3980,6 +4504,14 @@ namespace winrings
 
         case WM_MOUSEMOVE:
         {
+            if (GetCapture() == m_hwnd)
+            {
+                MSG queuedUp{};
+                const bool hasQueuedLeftUp = PeekMessageW(&queuedUp, m_hwnd, WM_LBUTTONUP, WM_LBUTTONUP, PM_NOREMOVE) != FALSE;
+                const bool leftDown = ((wp & MK_LBUTTON) != 0) || ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+                if (ShouldAutoReleaseOverlayCapture(true, leftDown, m_isOpen, m_isLockedOpen, hasQueuedLeftUp))
+                    CancelPendingPressAndReorder(true);
+            }
             if (!m_isOpen)
                 return 0;
 
@@ -4193,48 +4725,36 @@ namespace winrings
 
         case WM_LBUTTONDOWN:
         {
-            if (!m_isLockedOpen || m_dragActive || m_contextMenuOpen)
+            if (!m_isOpen || !m_isLockedOpen || m_dragActive || m_contextMenuOpen)
+            {
+                if (GetCapture() == m_hwnd)
+                    ReleaseCapture();
                 return 0;
+            }
             POINT clientPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             POINT screenPt = clientPt;
             ClientToScreen(m_hwnd, &screenPt);
+            if (!IsPointInActiveBounds(screenPt))
+            {
+                SyncOverlayClickThrough(&screenPt);
+                return 0;
+            }
             if (!m_hasLastPointer && m_selectedIndex < 0 && m_selectedSubIndex < 0)
                 UpdatePointer(screenPt.x, screenPt.y);
             const PointD localDip{ clientPt.x / m_dpiScale, clientPt.y / m_dpiScale };
 
-            const int closeHit = HitTestSubmenuCloseButton(localDip);
-            if (closeHit >= 0 && closeHit < static_cast<int>(m_submenuCards.size()))
+            if (m_orbitalOpen)
             {
-                const HWND targetHwnd = m_submenuCards[static_cast<size_t>(closeHit)].window
-                    ? m_submenuCards[static_cast<size_t>(closeHit)].window->hwnd
-                    : nullptr;
-                if (targetHwnd)
+                const int hitOrb = HitTestOrbitalMenu(localDip, m_orbitalGeom, static_cast<int>(m_orbitalItems.size()));
+                if (hitOrb >= 0)
                 {
-                    WindowTracker::CloseWindow(targetHwnd);
-                    const int slotIdx = m_expandedSlotIndex;
-                    auto eraseByHwnd = [&](std::vector<WindowEntry>& wins) {
-                        wins.erase(
-                            std::remove_if(wins.begin(), wins.end(),
-                                [&](const WindowEntry& w) { return w.hwnd == targetHwnd; }),
-                            wins.end());
-                    };
-                    if (slotIdx >= 0 && slotIdx < static_cast<int>(m_visibleSlots.size()))
-                        eraseByHwnd(m_visibleSlots[static_cast<size_t>(slotIdx)].windows);
-                    for (auto& s : m_allSlots)
-                        eraseByHwnd(s.windows);
-
-                    m_hoveredCloseSubIndex = -1;
-                    if (slotIdx >= 0 && slotIdx < static_cast<int>(m_visibleSlots.size()) &&
-                        SlotHasSubmenuItems(m_visibleSlots[static_cast<size_t>(slotIdx)]))
-                    {
-                        OpenSubmenuForSlot(slotIdx, localDip);
-                    }
-                    else
-                    {
-                        ClearSubmenu();
-                    }
-                    SyncDwmThumbnails();
-                    Render();
+                    m_pressKind = PressKind::OrbitalItem;
+                    m_orbitalPressedIndex = hitOrb;
+                    SetCapture(m_hwnd);
+                }
+                else
+                {
+                    CloseOrbitalMenu(false);
                 }
                 return 0;
             }
@@ -4248,6 +4768,15 @@ namespace winrings
                 m_pressScreenPt = screenPt;
                 m_pressStartTick = GetTickCount64();
                 m_selectedSubIndex = hitSub;
+                m_pressOnCloseButton = false;
+                const auto& card = m_submenuCards[static_cast<size_t>(hitSub)];
+                if (card.window)
+                {
+                    const RectD scaled = (static_cast<size_t>(hitSub) < m_submenuCardRects.size())
+                        ? m_submenuCardRects[static_cast<size_t>(hitSub)]
+                        : card.boundsDip;
+                    m_pressOnCloseButton = HitTestPipCloseButton(localDip, scaled, m_submenuIsTitleColumn);
+                }
                 SetCapture(m_hwnd);
                 return 0;
             }
@@ -4286,8 +4815,20 @@ namespace winrings
 
         case WM_LBUTTONUP:
         {
+            // IMPORTANT: Never call ReleaseCapture() before snapshotting/clearing m_reorderActive and
+            // m_pressKind! ReleaseCapture() synchronously sends WM_CAPTURECHANGED into HandleMessage(),
+            // which calls CancelPendingPressAndReorder(true) if press/reorder state is still active.
             if (!m_isLockedOpen)
+            {
+                m_pressKind = PressKind::None;
+                m_pressSlotIndex = -1;
+                m_pressSubIndex = -1;
+                m_pressOnCloseButton = false;
+                m_reorderActive = false;
+                if (GetCapture() == m_hwnd)
+                    ReleaseCapture();
                 return 0;
+            }
 
             POINT clientPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             POINT screenPt = clientPt;
@@ -4358,12 +4899,30 @@ namespace winrings
             }
 
             const PressKind kind = m_pressKind;
+            const int pressedSub = m_pressSubIndex;
+            const int pressedOrb = m_orbitalPressedIndex;
+            const bool pressedCloseBtn = m_pressOnCloseButton;
             m_pressKind = PressKind::None;
             m_pressSlotIndex = -1;
             m_pressSubIndex = -1;
             m_pressStartTick = 0;
+            m_orbitalPressedIndex = -1;
+            m_pressOnCloseButton = false;
             if (GetCapture() == m_hwnd)
                 ReleaseCapture();
+
+            if (kind == PressKind::OrbitalItem)
+            {
+                const int hitOrb = HitTestOrbitalMenu(localDip, m_orbitalGeom, static_cast<int>(m_orbitalItems.size()));
+                if (hitOrb >= 0 && hitOrb == pressedOrb && hitOrb < static_cast<int>(m_orbitalItems.size()))
+                {
+                    const UINT cmd = m_orbitalItems[static_cast<size_t>(hitOrb)].id;
+                    const RingSlot slotCopy = m_orbitalTargetSlot;
+                    CloseOrbitalMenu(true);
+                    ExecuteSlotContextCommand(cmd, slotCopy, false);
+                }
+                return 0;
+            }
 
             if (kind == PressKind::CenterDeadzone)
             {
@@ -4373,6 +4932,19 @@ namespace winrings
             }
             if (kind == PressKind::SubmenuCard)
             {
+                if (pressedCloseBtn && pressedSub >= 0 && pressedSub < static_cast<int>(m_submenuCards.size()))
+                {
+                    const auto& card = m_submenuCards[static_cast<size_t>(pressedSub)];
+                    if (card.window)
+                    {
+                        const RectD scaled = (static_cast<size_t>(pressedSub) < m_submenuCardRects.size())
+                            ? m_submenuCardRects[static_cast<size_t>(pressedSub)]
+                            : card.boundsDip;
+                        if (HitTestPipCloseButton(localDip, scaled, m_submenuIsTitleColumn, 4.0))
+                            CloseSubmenuWindowAt(pressedSub);
+                    }
+                    return 0;
+                }
                 const int hitSub = HitTestSubmenu(localDip);
                 if (hitSub >= 0 && hitSub < static_cast<int>(m_submenuCards.size()))
                 {
@@ -4403,13 +4975,43 @@ namespace winrings
 
         case WM_RBUTTONUP:
         {
-            POINT screenPt{};
-            GetCursorPos(&screenPt);
+            if (!m_isOpen)
+                return 0;
+            POINT clientPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            POINT screenPt = clientPt;
+            ClientToScreen(m_hwnd, &screenPt);
+            if (!IsPointInActiveBounds(screenPt))
+                return 0;
             if (m_contextMenuOpen)
             {
                 m_pendingContextMenu = true;
                 m_pendingContextMenuPt = screenPt;
                 DismissActiveContextFlyout();
+                return 0;
+            }
+            if (m_orbitalOpen)
+            {
+                const PointD localDip{ clientPt.x / m_dpiScale, clientPt.y / m_dpiScale };
+                const int hitOrb = HitTestOrbitalMenu(localDip, m_orbitalGeom, static_cast<int>(m_orbitalItems.size()));
+                if (hitOrb == -2)
+                {
+                    CloseOrbitalMenu(false);
+                    return 0;
+                }
+                const double dist = std::hypot(localDip.x - kCenterDip, localDip.y - kCenterDip);
+                if (dist <= m_config.deadzoneDip)
+                {
+                    CloseOrbitalMenu(true);
+                    ShowContextMenuAt(screenPt);
+                    return 0;
+                }
+                const int hitSlot = CalculateSectorIndex(
+                    localDip.x - kCenterDip, localDip.y - kCenterDip,
+                    static_cast<int>(m_visibleSlots.size()), m_config.deadzoneDip);
+                if (hitSlot >= 0 && hitSlot != m_orbitalSlotIndex)
+                    OpenOrbitalMenuForSlot(hitSlot);
+                else
+                    CloseOrbitalMenu(false);
                 return 0;
             }
             ShowContextMenuAt(screenPt);

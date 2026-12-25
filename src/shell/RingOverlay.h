@@ -13,9 +13,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../shared/MouseSafetyMath.h"
+#include "../shared/OrbitalMenuMath.h"
+#include "../shared/PipLayoutMath.h"
 #include "../shared/RadialMath.h"
 #include "../shared/WinRingsConfig.h"
 #include "AcrylicBackdrop.h"
+#include "ContextFlyout.h"
 #include "DropTarget.h"
 #include "DwmThumbPool.h"
 #include "SlotModel.h"
@@ -68,7 +72,8 @@ namespace winrings
         void OpenAt(int physicalX, int physicalY, std::vector<RingSlot> slots, bool lockOpen,
             const std::wstring& profileId = L"");
         void RepositionTo(int physicalX, int physicalY);
-        void LockOpen() noexcept { m_isLockedOpen = true; }
+        void LockOpen() noexcept;
+        void SyncOverlayClickThrough(const POINT* screenPt = nullptr) noexcept;
         void UpdatePointer(int physicalX, int physicalY);
         void HandleScrollWheel(int wheelDelta);
         void CommitSelectionAndClose();
@@ -86,6 +91,7 @@ namespace winrings
             const RingSlot* subSlot = nullptr;
             double currentScale = 1.0;
             double targetScale = 1.0;
+            bool hasLiveThumb = false;
         };
 
         enum class PressKind
@@ -93,7 +99,8 @@ namespace winrings
             None,
             CenterDeadzone,
             RingSlot,
-            SubmenuCard
+            SubmenuCard,
+            OrbitalItem
         };
 
         struct RankedMatch
@@ -108,7 +115,6 @@ namespace winrings
         enum class ActiveBackdropBackend
         {
             None,
-            WcaDualHwnd,
             TaskbarComposition,
             MatteDComp
         };
@@ -116,15 +122,8 @@ namespace winrings
         using ThemeColors = RingMaterialSpec;
 
         static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
-        static LRESULT CALLBACK WcaBackdropWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
         LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
 
-        bool CreateWcaBackdropWindow();
-        void DestroyWcaBackdropWindow();
-        void UpdateWcaMaterial(const ThemeColors& tc);
-        void UpdateWcaRegion(float dpiScale, float openScale, float outerR, float holeR,
-            bool hasCurvedArc, bool hasQuery, const D2D1_ROUNDED_RECT& searchPill,
-            bool hasSummary, const D2D1_ROUNDED_RECT& centerPill);
         bool EnsureDCompPipeline();
         void ReleaseDCompPipeline();
         bool SyncBackdropBackend(SurfaceTexture desired, const SwitcherConfig& effectiveCfg);
@@ -144,16 +143,20 @@ namespace winrings
         bool SlotHasSubmenuItems(const RingSlot& slot) const noexcept;
         void OpenSubmenuForSlot(int slotIndex, PointD originDip);
         void ClearSubmenu();
+        void RefreshActiveSubmenuCardRects();
         int HitTestSubmenu(PointD localDip) const noexcept;
-        D2D1_RECT_F GetSubmenuCloseRectDip(const D2D1_RECT_F& cardRectDip, WindowViewMode mode) const noexcept;
-        int HitTestSubmenuCloseButton(PointD localDip) const noexcept;
+        void CloseSubmenuWindowAt(int subIndex);
+        RectD ComputeWorkAreaLocalDip() const noexcept;
         void SyncDwmThumbnails();
         void StepAnimations();
         Microsoft::WRL::ComPtr<ID2D1Geometry> BuildAnnulusGeometry(float outerR, float holeR) const;
-        Microsoft::WRL::ComPtr<ID2D1Geometry> BuildCurvedArcGeometry(const IconArcLayout& arc) const;
-        void DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, bool paintFill, bool paintNoise);
+        Microsoft::WRL::ComPtr<ID2D1Geometry> BuildCurvedArcGeometry(const IconArcLayout& arc, float radialOffsetDip = 0.0f) const;
+        void DrawCurvedArcTrack(ID2D1Geometry* arcGeo, const IconArcLayout& arc, const ThemeColors& tc, float dpiScale, bool paintFill, bool paintNoise);
         void Render();
         void ActivateSlotOrWindow(const RingSlot* slot, const WindowEntry* win, bool shiftHeld);
+        void OpenOrbitalMenuForSlot(int slotIndex);
+        void CloseOrbitalMenu(bool immediate);
+        void ExecuteSlotContextCommand(UINT cmd, const RingSlot& actionSlot, bool isSearchSlot);
         void ShowContextMenuAt(POINT screenPt);
         std::wstring BuildFilterSummary() const;
 
@@ -179,15 +182,7 @@ namespace winrings
         std::wstring m_activeProfileId = L"default";
 
         HWND m_hwnd = nullptr;
-        HWND m_wcaBackdropHwnd = nullptr;
         bool m_classRegistered = false;
-        bool m_wcaClassRegistered = false;
-        bool m_bufferedPaintInit = false;
-        bool m_wcaBackdropActive = false;
-        int m_lastWcaState = -1;
-        DWORD m_lastWcaGradColor = 0;
-        int m_lastWcaDark = -1;
-        uint64_t m_lastWcaRegionHash = 0;
         RingDropTarget* m_dropTarget = nullptr;
         DwmThumbPool m_thumbPool;
 
@@ -200,6 +195,7 @@ namespace winrings
         Microsoft::WRL::ComPtr<IDWriteFactory> m_dwriteFactory;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_titleFormat;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_smallFormat;
+        Microsoft::WRL::ComPtr<IDWriteTextFormat> m_pipTitleFormat;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_searchFormat;
         Microsoft::WRL::ComPtr<IDWriteTextFormat> m_glyphFormat;
         Microsoft::WRL::ComPtr<IDCompositionDevice> m_dcompDevice;
@@ -213,6 +209,10 @@ namespace winrings
         ActiveBackdropBackend m_activeBackend = ActiveBackdropBackend::None;
         Microsoft::WRL::ComPtr<ID2D1Bitmap1> m_noiseBitmap;
         Microsoft::WRL::ComPtr<ID2D1BitmapBrush> m_noiseBrush;
+        D2D1_RECT_F m_lastCenterPillRectDip{};
+        bool m_lastHasCenterPill = false;
+        D2D1_RECT_F m_lastSearchPillRectDip{};
+        bool m_lastHasSearchPill = false;
         int m_swapWidthPx = 0;
         int m_swapHeightPx = 0;
 
@@ -230,14 +230,17 @@ namespace winrings
         bool m_submenuHasArcTrack = false;
         IconArcLayout m_submenuArcLayout{};
         std::vector<SubmenuCard> m_submenuCards;
+        std::vector<RectD> m_submenuBaseCardRects;
         std::vector<RectD> m_submenuCardRects;
 
         double m_dpiScale = 1.0;
         PointD m_centerScreenPhysical{};
         int m_selectedIndex = -1;
         int m_expandedSlotIndex = -1;
+        int m_folderScrollOffset = 0;
         int m_selectedSubIndex = -1;
         int m_hoveredCloseSubIndex = -1;
+        bool m_pressOnCloseButton = false;
         RectD m_submenuBoundsDip{};
         PointD m_corridorOriginDip{};
         bool m_submenuIsTitleColumn = false;
@@ -250,11 +253,21 @@ namespace winrings
         bool m_isOpen = false;
         bool m_isLockedOpen = false;
         bool m_openedForTrayPreview = false;
+        bool m_overlayClickThrough = true;
         bool m_overlayRegionClipped = false;
         uint64_t m_lastOverlayRegionHash = 0;
         bool m_contextMenuOpen = false;
         bool m_pendingContextMenu = false;
         POINT m_pendingContextMenuPt{};
+        bool m_orbitalOpen = false;
+        int m_orbitalSlotIndex = -1;
+        int m_orbitalClosingSlotIndex = -1;
+        int m_orbitalHoveredIndex = -1;
+        int m_orbitalPressedIndex = -1;
+        double m_orbitalProgress = 0.0;
+        OrbitalMenuGeometry m_orbitalGeom{};
+        std::vector<ContextFlyoutItem> m_orbitalItems;
+        RingSlot m_orbitalTargetSlot{};
         bool m_modalDialogOpen = false;
         bool m_dragActive = false;
         bool m_dragOverCenter = false;

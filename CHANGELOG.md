@@ -2,6 +2,21 @@
 
 All notable changes to **WinRings** are documented in this file.
 
+## [v4.2.0.0] - 2026-12-25 (WinRings-Custom v4.2 — Upstream v4.1.0 + v4.2 Merged with WinRust Standalone & UIPI Fixes)
+
+### Merged Upstream `AhmadotEng/WinRings` `v4.1.0` + `v4.2` (`2585f86`)
+- **Concentric Curved Multi-Window PIP Previews (`v4.1.0`):** On-demand `DwmThumbPool` (zero idle HWNDs), curved fan for 2–9 windows, top-right close (`×`) button, and configurable **`Expand on Hover`** (`105%–150%`, default `125%`).
+- **MSIX / Microsoft Store App Pinning & Icon Survival (`v4.2`):** Extracts AUMID via `GetApplicationUserModelId` (`shell:AppsFolder\<AUMID>`), matches legacy `WindowsApps\` paths by PackageFamilyName, survives Windows Store auto-updates without losing icons, and resolves friendly names.
+- **Orbital Mini-Ring Context Menu (`v4.2`):** Right-clicking a ring icon opens the radial in-overlay Orbital Mini-Ring with instant icon switching (preserving custom `Run as administrator` action).
+- **Click Top App to Hide, High-DPI Icons & Single-HWND Glass Cleanup (`v4.1.0`–`v4.2`):** Switched to `TaskbarGlass` (default) and `PureMatte` single-HWND pipeline, auto-migrating legacy `A4SAcrylic` configs; removed dual-HWND WCA backdrop and 20 Hz edge-sampling timer; added `winrings_app.ico`, `AllowSetForegroundWindow` launch promotion, LZMS native installer, and fast non-blocking updates.
+
+### Preserved Akram Custom Features & Fixes
+- **WinRust Standalone Mode (`src/shared/StandaloneCompat.h`, `WinRings_StartStandalone`):** Automatic and live bidirectional Explorer `<->` Standalone switching (`1500 ms` poll) when `topbar.exe` / `rs-shell.exe` runs; `Deploy-WinRings.ps1` skips Explorer restart when WinRust is active.
+- **UIPI De-Elevation & `VK 0xE8` Mask Key Fix:** `ShouldAttemptDeElevatedLaunch` uses Tier-2 `sihost.exe` -> `explorer.exe` token borrowing (`TokenLinkedToken` explicitly removed because it returns `ERROR_BAD_IMPERSONATION_LEVEL 1346` without `SeTcbPrivilege`); external `VK 0xE8` mask keys (WinRust `Win+Space`) treated as solo-Win chord cancellation.
+- **Zero-Hook `FullWorkAreaCtrl`, `TopBarHook`, `MediaIsland`, Gestures & Drag-to-Snap:** Kept silent `RestoreFullWorkAreaOnly()` (`fWinIni = 0`) + debounced refit (never `Hooked_SystemParametersInfoW`), `SelectionIndicatorStyle`, `disableRingBlur` fast mode, `TopBarHook`, `XamlTaskbarCtrl`, `MediaIsland`, `GestureEngine`, `WindowSnapCtrl`, and custom Search Arc / empty-ring menu actions (`Toggle Top Minimal Bar`, `Show Media Island`, `New Collection...`).
+
+---
+
 ## [v4.1.0.0] - 2026-12-15 (Dual-Mode Standalone & WinRust Compatibility)
 
 ### Added & Changed
@@ -9,6 +24,10 @@ All notable changes to **WinRings** are documented in this file.
   - Added `WinRings_StartStandalone` export and `ShellController::StartStandalone` so `WinRingsShell.dll` runs in-process inside `WinRingsHost.exe` without `explorer.exe` injection, without `TopBarHook`/`XamlTaskbarCtrl`/`FullWorkAreaCtrl`, and without duplicate LL input hooks when `topbar.exe`/`rs-shell.exe` or a custom Winlogon `Shell` is active (or via `--standalone`, or after 3 Explorer-wait retries).
   - Updated `WindowTracker` (`SetForegroundChangedCallback`, WinRust protected process guard), `MediaIsland` (safe fullscreen/offscreen `Shell_TrayWnd` handling + zero pill-shift in Standalone Mode), `SettingsWindow` (`TaskbarCreated` tray registration), and `Deploy-WinRings.ps1` (skipping `explorer.exe` restart/relaunch when WinRust is running).
   - Preserved full Explorer Mode (`v4.0.0.0`) automatically when Windows Explorer is the active shell.
+
+---
+
+## [v4.0.0] - 2026-11-26 (Upstream v4.0 — Unified Native App, Rebuilt Settings UI & Hit-Region Engine)
 
 ---
 

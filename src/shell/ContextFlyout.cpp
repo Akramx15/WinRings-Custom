@@ -12,6 +12,8 @@
 #include <cmath>
 #include <vector>
 
+#include "../shared/WindowVisibilityMath.h"
+
 namespace winrings
 {
     namespace
@@ -39,7 +41,12 @@ namespace winrings
         class ContextFlyoutPopup
         {
         public:
-            UINT Show(HINSTANCE instance, HWND ownerHwnd, POINT anchorScreenPt, const std::vector<ContextFlyoutItem>& items)
+            UINT Show(
+                HINSTANCE instance,
+                HWND ownerHwnd,
+                POINT anchorScreenPt,
+                const std::vector<ContextFlyoutItem>& items,
+                const ContextFlyoutPlacement* placement)
             {
                 if (items.empty())
                     return 0;
@@ -113,17 +120,23 @@ namespace winrings
                     }
                 }
 
-                int x = anchorScreenPt.x;
-                int y = anchorScreenPt.y;
-                if (x + wPx > safe.right - padPx)
-                    x = anchorScreenPt.x - wPx;
-                x = std::clamp(x, static_cast<int>(safe.left + padPx),
-                    (std::max)(static_cast<int>(safe.left + padPx), static_cast<int>(safe.right - wPx - padPx)));
-
-                if (y + hPx > safe.bottom - padPx)
-                    y = anchorScreenPt.y - hPx;
-                y = std::clamp(y, static_cast<int>(safe.top + padPx),
-                    (std::max)(static_cast<int>(safe.top + padPx), static_cast<int>(safe.bottom - hPx - padPx)));
+                const int gapPx = static_cast<int>(std::lround(10.0f * m_dpiScale));
+                const PixelRect safePx{ safe.left, safe.top, safe.right, safe.bottom };
+                const FlyoutOriginPx origin = ComputeContextFlyoutOriginPx(
+                    placement && placement->avoidRingCircle,
+                    anchorScreenPt.x,
+                    anchorScreenPt.y,
+                    placement ? placement->ringCenterScreenPx.x : 0,
+                    placement ? placement->ringCenterScreenPx.y : 0,
+                    placement ? placement->ringOuterRadiusPx : 0,
+                    placement ? placement->outwardAngleRad : 0.0,
+                    wPx,
+                    hPx,
+                    safePx,
+                    padPx,
+                    gapPx);
+                const int x = origin.x;
+                const int y = origin.y;
 
                 m_hwnd = CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -567,7 +580,8 @@ namespace winrings
         HINSTANCE instance,
         HWND ownerHwnd,
         POINT anchorScreenPt,
-        const std::vector<ContextFlyoutItem>& items)
+        const std::vector<ContextFlyoutItem>& items,
+        const ContextFlyoutPlacement* placement)
     {
         if (ContextFlyoutPopup::s_activePopup)
         {
@@ -576,7 +590,7 @@ namespace winrings
         }
         ContextFlyoutPopup popup;
         ContextFlyoutPopup::s_activePopup = &popup;
-        const UINT result = popup.Show(instance, ownerHwnd, anchorScreenPt, items);
+        const UINT result = popup.Show(instance, ownerHwnd, anchorScreenPt, items, placement);
         if (ContextFlyoutPopup::s_activePopup == &popup)
             ContextFlyoutPopup::s_activePopup = nullptr;
         return result;

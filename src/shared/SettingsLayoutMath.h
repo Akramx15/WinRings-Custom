@@ -91,14 +91,16 @@ namespace winrings
         double outerRadiusDip,
         double maxCenterDip) noexcept
     {
-        return std::clamp(outerRadiusDip + 28.0, 24.0, (std::max)(24.0, maxCenterDip));
+        return std::clamp(outerRadiusDip + 2.0, 24.0, (std::max)(24.0, maxCenterDip));
     }
 
     inline bool ShouldClipOverlayToActiveRegion(
         bool isOpen,
-        bool isDragOrReorderActive) noexcept
+        bool /*isDragOrReorderActive*/) noexcept
     {
-        return isOpen && !isDragOrReorderActive;
+        // Always keep the overlay tightly clipped to active ring geometry whenever open;
+        // never unclip the full 760x760 TOPMOST bounding box over other processes.
+        return isOpen;
     }
 
     inline bool IsRingSlotPressWithinOuterRadius(
@@ -106,7 +108,7 @@ namespace winrings
         double deadzoneDip,
         double outerRadiusDip) noexcept
     {
-        return distDip > deadzoneDip && distDip <= outerRadiusDip + 12.0;
+        return distDip > deadzoneDip && distDip <= outerRadiusDip + 2.0;
     }
 
     inline float ResolveSidebarIconHoverAlpha(
@@ -146,5 +148,29 @@ namespace winrings
         bool isSMenu) noexcept
     {
         return !isDefault && !isSMenu;
+    }
+
+    inline bool ShouldForwardDuplicateHostLaunchToSettings(
+        bool isDefaultHostCommand,
+        bool isNoTrayFlag) noexcept
+    {
+        return isDefaultHostCommand && !isNoTrayFlag;
+    }
+
+    inline bool ShouldSendLivePreviewUpdate(
+        bool livePreviewSent,
+        bool forceSendLook,
+        POINT prevAnchor,
+        POINT nextAnchor,
+        const wchar_t* prevProfileId,
+        const wchar_t* nextProfileId) noexcept
+    {
+        if (!livePreviewSent || forceSendLook)
+            return true;
+        if (prevAnchor.x != nextAnchor.x || prevAnchor.y != nextAnchor.y)
+            return true;
+        const wchar_t* a = prevProfileId ? prevProfileId : L"";
+        const wchar_t* b = nextProfileId ? nextProfileId : L"";
+        return _wcsicmp(a, b) != 0;
     }
 } // namespace winrings

@@ -51,6 +51,9 @@ namespace winrings
         /// Looks up a friendly Start Menu display name for an executable path if indexed.
         std::wstring FindFriendlyNameForExe(const std::wstring& exePath) const;
 
+        /// Looks up a friendly AppsFolder display name for an MSIX/UWP AUMID if indexed.
+        std::wstring FindFriendlyNameForAumid(const std::wstring& aumid) const;
+
         static std::wstring CanonicalPathKey(const std::wstring& path);
 
     private:
@@ -61,6 +64,7 @@ namespace winrings
         mutable std::mutex m_mutex;
         std::vector<IndexedApp> m_entries;
         std::unordered_map<std::wstring, std::wstring> m_exeToFriendlyName;
+        std::unordered_map<std::wstring, std::wstring> m_aumidToFriendlyName;
         std::unordered_map<std::wstring, Microsoft::WRL::ComPtr<IWICBitmapSource>> m_iconCache;
 
         std::atomic<bool> m_refreshing{ false };

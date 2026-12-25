@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "../shared/ClockFormat.h"
+#include "../shared/PipLayoutMath.h"
 #include "../shared/RingThemeEngine.h"
 #include "../shared/SettingsLayoutMath.h"
 #include "../shared/SlotMatching.h"
@@ -55,7 +56,8 @@ namespace winrings::host
         constexpr float kFooterTop = 520.0f;
 
         constexpr float kShortcutViewportTop = 48.0f;
-        constexpr float kShortcutViewportBot = 272.0f;
+        constexpr float kShortcutViewportBot = 236.0f;
+        constexpr float kShortcutRowPitch = 42.0f;
         constexpr float kPinsViewportTop = 172.0f;
         constexpr float kPinsViewportBot = 498.0f;
         constexpr float kPinRowH = 34.0f;
@@ -750,16 +752,24 @@ namespace winrings::host
 
             HitRect footerStatusPill{ 10.0f, 526.0f, 134.0f, 554.0f };
 
-            // Tab 0: General
-            HitRect addTriggerBtn{ 758.0f, 14.0f, 822.0f, 36.0f };
+            // Tab 0: General (left column 178..466 + right PIP preview stage 480..826)
+            HitRect addTriggerBtn{ 412.0f, 14.0f, 466.0f, 36.0f };
             HitRect triggerPill[kMaxTriggerBindings]{};
+            HitRect triggerWarnBadge[kMaxTriggerBindings]{};
             HitRect triggerProfileBadge[kMaxTriggerBindings]{};
             HitRect triggerRemove[kMaxTriggerBindings]{};
             float triggerContentH = 0.0f;
-            HitRect behaviorRow[4]{};
+            HitRect activeBehaviorHold{ 187.0f, 285.0f, 322.0f, 313.0f };
+            HitRect activeBehaviorToggle{ 322.0f, 285.0f, 457.0f, 313.0f };
+            HitRect optionRow[4]{};
+            HitRect pipPreviewCanvas{ 494.0f, 48.0f, 812.0f, 324.0f };
+            HitRect pipPresetChip[3]{};
+            HitRect pipSliderTrack{ 538.0f, 376.0f, 766.0f, 398.0f };
+            HitRect pipHoverZoomRow{ 504.0f, 416.0f, 802.0f, 444.0f };
+            HitRect pipHoverZoomSliderTrack{ 540.0f, 452.0f, 766.0f, 476.0f };
 
             // Tab 1: Appearance (left column 178..466)
-            HitRect texCard[3]{};
+            HitRect texCard[2]{};
             HitRect modeChip[3]{};
             HitRect surfaceDot[8]{};
             HitRect accentAutoChip{ 178.0f, 178.0f, 232.0f, 202.0f };
@@ -824,6 +834,7 @@ namespace winrings::host
         HWND hostHwnd = nullptr;
         HWND uiHwnd = nullptr;
         HICON trayIcon = nullptr;
+        HICON appIconBig = nullptr;
         UINT taskbarCreatedMsg = 0;
         bool trayAdded = false;
         unsigned trayRetryCount = 0;
@@ -839,6 +850,9 @@ namespace winrings::host
         bool minimized = false;
         bool dirty = false;
         bool livePreviewSent = false;
+        POINT lastPreviewAnchor{ 0, 0 };
+        std::wstring lastPreviewProfileId;
+        uint64_t lastDiskConfigStamp = 0;
         bool syncingRing = false;
         bool modalOpen = false;
         int hoverNav = -1;
@@ -850,6 +864,8 @@ namespace winrings::host
         bool hoverConfigBtn = false;
         bool hoverProfileResetBtn = false;
         bool hoverProfileDeleteBtn = false;
+        int hoverTriggerWarn = -1;
+        bool hoverPipPreview = false;
         bool trackingMouseLeave = false;
         int dragSlider = -1;
         SettingId dragGenericSlider = SettingId::None;
@@ -995,6 +1011,11 @@ namespace winrings::host
                 DestroyIcon(trayIcon);
                 trayIcon = nullptr;
             }
+            if (appIconBig)
+            {
+                DestroyIcon(appIconBig);
+                appIconBig = nullptr;
+            }
         }
 
         void ShowTrayContextMenu()
@@ -1131,6 +1152,45 @@ namespace winrings::host
             }
         }
 
+        static uint64_t MixStamp(uint64_t h, uint64_t v) noexcept
+        {
+            h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+
+        static uint64_t ComputeConfigDiskStamp() noexcept
+        {
+            uint64_t h = 0x517CC1B727220A95ULL;
+            auto mixFile = [&](const std::wstring& p) {
+                WIN32_FILE_ATTRIBUTE_DATA attr{};
+                if (GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &attr))
+                {
+                    h = MixStamp(h, (static_cast<uint64_t>(attr.ftLastWriteTime.dwHighDateTime) << 32) | attr.ftLastWriteTime.dwLowDateTime);
+                    h = MixStamp(h, (static_cast<uint64_t>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow);
+                }
+            };
+            const std::wstring cfgPath = SwitcherConfig::ConfigPath();
+            mixFile(cfgPath);
+            const std::wstring profDir = SwitcherConfig::ProfilesDirectoryForConfigPath(cfgPath);
+            const std::wstring pattern = profDir + L"\\*.json";
+            WIN32_FIND_DATAW fd{};
+            HANDLE find = FindFirstFileW(pattern.c_str(), &fd);
+            if (find != INVALID_HANDLE_VALUE)
+            {
+                do
+                {
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+                        continue;
+                    h = MixStamp(h, (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime);
+                    h = MixStamp(h, (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow);
+                    for (const wchar_t* c = fd.cFileName; *c; ++c)
+                        h = MixStamp(h, static_cast<uint64_t>(*c));
+                } while (FindNextFileW(find, &fd));
+                FindClose(find);
+            }
+            return h ? h : 1ULL;
+        }
+
         void SyncLiveRingPreview(bool sendLook = false)
         {
             if (syncingRing)
@@ -1148,15 +1208,26 @@ namespace winrings::host
                 ClientToScreen(uiHwnd, &clientOrigin);
                 const POINT anchor = ComputeRingStageCenterPhysical(
                     clientOrigin, dpiScale, kStageL, kStageT, kStageR, kStageB);
-                if (!livePreviewSent || sendLook)
-                    SendDelta(MakeLookDelta(config));
-                if (SendDelta(MakePreviewDelta(true, anchor.x, anchor.y, selectedProfileId)))
-                    livePreviewSent = true;
+                if (ShouldSendLivePreviewUpdate(
+                        livePreviewSent, sendLook,
+                        lastPreviewAnchor, anchor,
+                        lastPreviewProfileId.c_str(), selectedProfileId.c_str()))
+                {
+                    if (!livePreviewSent || sendLook)
+                        SendDelta(MakeLookDelta(config));
+                    if (SendDelta(MakePreviewDelta(true, anchor.x, anchor.y, selectedProfileId)))
+                    {
+                        livePreviewSent = true;
+                        lastPreviewAnchor = anchor;
+                        lastPreviewProfileId = selectedProfileId;
+                    }
+                }
             }
             else if (livePreviewSent)
             {
                 SendDelta(MakePreviewDelta(false, 0, 0, selectedProfileId));
                 livePreviewSent = false;
+                lastPreviewProfileId.clear();
             }
 
             syncingRing = false;
@@ -1173,6 +1244,24 @@ namespace winrings::host
             Invalidate();
         }
 
+        static void ForceWindowToForeground(HWND target) noexcept
+        {
+            if (!target || !IsWindow(target))
+                return;
+            if (SetForegroundWindow(target) && GetForegroundWindow() == target)
+                return;
+            HWND fg = GetForegroundWindow();
+            const DWORD curTid = GetCurrentThreadId();
+            const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+            const bool attached = (fgTid != 0 && fgTid != curTid) &&
+                (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+            BringWindowToTop(target);
+            SetWindowPos(target, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(target);
+            if (attached)
+                AttachThreadInput(curTid, fgTid, FALSE);
+        }
+
         void OpenWindow(bool activate)
         {
             if (uiHwnd && IsWindow(uiHwnd))
@@ -1181,29 +1270,40 @@ namespace winrings::host
                     ShowWindow(uiHwnd, SW_RESTORE);
                 minimized = false;
                 windowActive = true;
+                SyncFromDisk(false);
                 if (activate)
-                    SetForegroundWindow(uiHwnd);
+                    ForceWindowToForeground(uiHwnd);
                 SyncLiveRingPreview();
                 Invalidate();
                 return;
             }
 
+            if (!appIconBig && instance)
+            {
+                appIconBig = static_cast<HICON>(LoadImageW(
+                    instance, MAKEINTRESOURCEW(1), IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR));
+            }
+            HICON winIconBig = appIconBig ? appIconBig : trayIcon;
+            HICON winIconSmall = trayIcon;
+
             WNDCLASSEXW wc{ sizeof(wc) };
             wc.lpfnWndProc = SettingsWndProc;
             wc.hInstance = instance;
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.hIcon = trayIcon;
-            wc.hIconSm = trayIcon;
+            wc.hIcon = winIconBig;
+            wc.hIconSm = winIconSmall;
             wc.lpszClassName = kSettingsWndClass;
             if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
                 return;
 
             config = SwitcherConfig::LoadOrCreate();
+            lastDiskConfigStamp = ComputeConfigDiskStamp();
             if (!config.FindProfile(selectedProfileId))
                 selectedProfileId = L"default";
 
             dirty = false;
             livePreviewSent = false;
+            lastPreviewProfileId.clear();
             windowActive = true;
             minimized = false;
             modalOpen = false;
@@ -1216,6 +1316,8 @@ namespace winrings::host
             hoverConfigBtn = false;
             hoverProfileResetBtn = false;
             hoverProfileDeleteBtn = false;
+            hoverTriggerWarn = -1;
+            hoverPipPreview = false;
             trackingMouseLeave = false;
             dragSlider = -1;
             dragGenericSlider = SettingId::None;
@@ -1261,6 +1363,11 @@ namespace winrings::host
             if (!uiHwnd)
                 return;
 
+            if (winIconBig)
+                SendMessageW(uiHwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(winIconBig));
+            if (winIconSmall)
+                SendMessageW(uiHwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(winIconSmall));
+
             const BOOL dark = TRUE;
             DwmSetWindowAttribute(uiHwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
             const COLORREF capCol = RGB(24, 24, 27);
@@ -1278,7 +1385,7 @@ namespace winrings::host
 
             ShowWindow(uiHwnd, activate ? SW_SHOWNORMAL : SW_SHOWNOACTIVATE);
             if (activate)
-                SetForegroundWindow(uiHwnd);
+                ForceWindowToForeground(uiHwnd);
             Render();
             SyncLiveRingPreview();
         }
@@ -1299,13 +1406,18 @@ namespace winrings::host
             {
                 SendDelta(MakePreviewDelta(false, 0, 0, selectedProfileId));
                 livePreviewSent = false;
+                lastPreviewProfileId.clear();
             }
 
             if (dirty)
             {
+                SwitcherConfig diskCfg;
+                if (SwitcherConfig::LoadFromFile(SwitcherConfig::ConfigPath(), diskCfg))
+                    MergeExternalConfigIntoSettings(config, diskCfg, true, &selectedProfileId);
                 config.PullFromDefaultProfileMirror();
                 config.Save();
-                SendDelta(MakeSimpleDelta(DeltaOp::FlushSaveToDisk));
+                lastDiskConfigStamp = ComputeConfigDiskStamp();
+                SendDelta(MakeReloadFromDiskDelta());
                 if (bridge.onConfigSaved)
                     bridge.onConfigSaved();
                 dirty = false;
@@ -1328,9 +1440,27 @@ namespace winrings::host
         {
             if (uiHwnd && IsWindow(uiHwnd))
             {
+                lastPreviewProfileId.clear();
                 SyncLiveRingPreview();
                 Invalidate();
             }
+        }
+
+        void SyncFromDisk(bool force = false)
+        {
+            if (!uiHwnd || !IsWindow(uiHwnd))
+                return;
+            const uint64_t stamp = ComputeConfigDiskStamp();
+            if (!force && stamp != 0 && stamp == lastDiskConfigStamp)
+                return;
+            SwitcherConfig diskCfg;
+            if (!SwitcherConfig::LoadFromFile(SwitcherConfig::ConfigPath(), diskCfg))
+                return;
+            lastDiskConfigStamp = stamp;
+            MergeExternalConfigIntoSettings(config, diskCfg, dirty, &selectedProfileId);
+            ClampTriggerScroll();
+            ClampPinsScroll();
+            Invalidate();
         }
 
         bool InitGraphics(int wPx, int hPx)
@@ -1527,13 +1657,7 @@ namespace winrings::host
         float ComputeTriggersContentHeight() const noexcept
         {
             const size_t tCount = (std::min)(config.triggers.size(), kMaxTriggerBindings);
-            float y = 0.0f;
-            for (size_t i = 0; i < tCount; ++i)
-            {
-                const TriggerConflictInfo ci = AnalyzeTriggerConflict(config.triggers[i]);
-                y += ci.summary.empty() ? 42.0f : 58.0f;
-            }
-            return y;
+            return static_cast<float>(tCount) * kShortcutRowPitch;
         }
 
         void ClampTriggerScroll() noexcept
@@ -1749,7 +1873,8 @@ namespace winrings::host
             }
             if (msg == WM_LBUTTONDOWN)
             {
-                if (capRightDown)
+                const bool asyncRightDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if (capRightDown && asyncRightDown)
                 {
                     capRightDown = false;
                     TriggerBinding b;
@@ -1759,6 +1884,7 @@ namespace winrings::host
                     FinishCapturedBinding(b);
                     return 1;
                 }
+                capRightDown = false;
                 if (!insideUi)
                 {
                     CancelCapture();
@@ -1817,6 +1943,7 @@ namespace winrings::host
         {
             config.PullFromDefaultProfileMirror();
             config.Save();
+            lastDiskConfigStamp = ComputeConfigDiskStamp();
             dirty = false;
             ClampPinsScroll();
             SendDelta(MakeReloadFromDiskDelta(selectedProfileId));
@@ -2196,34 +2323,62 @@ namespace winrings::host
                 lo.footerStatusPill = HitRect{ 10.0f, 526.0f, pillR, 554.0f };
             }
 
-            // General shortcuts layout (x = 178..822, viewport 48..272)
+            // General left column (x = 178..466, matching Appearance & Profiles)
             lo.triggerContentH = ComputeTriggersContentHeight();
             const float sViewH = kShortcutViewportBot - kShortcutViewportTop;
             const float sMax = (std::max)(0.0f, lo.triggerContentH - sViewH);
             const float sScroll = std::clamp(triggerScrollDip, 0.0f, sMax);
-            const float pillR = (lo.triggerContentH > sViewH) ? 772.0f : 778.0f;
+            const float trigRowR = (lo.triggerContentH > sViewH) ? 450.0f : 458.0f;
+            const float pillR = trigRowR - 28.0f;
             float sy = kShortcutViewportTop - sScroll;
             const size_t tCount = (std::min)(config.triggers.size(), kMaxTriggerBindings);
             for (size_t i = 0; i < tCount; ++i)
             {
-                lo.triggerPill[i] = HitRect{ 192.0f, sy, pillR, sy + 34.0f };
-                lo.triggerProfileBadge[i] = HitRect{ pillR - 92.0f, sy + 5.0f, pillR - 6.0f, sy + 29.0f };
-                lo.triggerRemove[i] = HitRect{ pillR + 6.0f, sy + 2.0f, pillR + 30.0f, sy + 32.0f };
+                lo.triggerPill[i] = HitRect{ 186.0f, sy, pillR, sy + 34.0f };
+                lo.triggerProfileBadge[i] = HitRect{ pillR - 74.0f, sy + 5.0f, pillR - 6.0f, sy + 29.0f };
+                lo.triggerRemove[i] = HitRect{ pillR + 4.0f, sy + 2.0f, trigRowR, sy + 32.0f };
                 const TriggerConflictInfo ci = AnalyzeTriggerConflict(config.triggers[i]);
-                sy += ci.summary.empty() ? 42.0f : 58.0f;
+                if (!ci.summary.empty())
+                {
+                    const float wx = lo.triggerProfileBadge[i].l - 22.0f;
+                    lo.triggerWarnBadge[i] = HitRect{ wx, sy + 9.0f, wx + 16.0f, sy + 25.0f };
+                }
+                else
+                {
+                    lo.triggerWarnBadge[i] = HitRect{};
+                }
+                sy += kShortcutRowPitch;
             }
 
+            // Active Behavior segmented pill switch (Hold | Toggle -> gestureTapOpenClose)
+            lo.activeBehaviorHold = HitRect{ 187.0f, 285.0f, 322.0f, 313.0f };
+            lo.activeBehaviorToggle = HitRect{ 322.0f, 285.0f, 457.0f, 313.0f };
+
+            // Options card (4 independent toggles, y = 354..506 -> 38 DIP per row)
             for (int i = 0; i < 4; ++i)
             {
-                const float by = 312.0f + static_cast<float>(i) * 48.0f;
-                lo.behaviorRow[i] = HitRect{ 178.0f, by, 822.0f, by + 48.0f };
+                const float oy = 354.0f + static_cast<float>(i) * 38.0f;
+                lo.optionRow[i] = HitRect{ 178.0f, oy, 466.0f, oy + 38.0f };
             }
 
+            // Right stage PIP Window Size & Expand-on-Hover controls (x = 480..826)
+            lo.pipPreviewCanvas = HitRect{ 494.0f, 48.0f, 812.0f, 324.0f };
+            lo.pipPresetChip[0] = HitRect{ 670.0f, 346.0f, 708.0f, 366.0f };
+            lo.pipPresetChip[1] = HitRect{ 713.0f, 346.0f, 755.0f, 366.0f };
+            lo.pipPresetChip[2] = HitRect{ 760.0f, 346.0f, 802.0f, 366.0f };
+            lo.pipSliderTrack = HitRect{ 538.0f, 376.0f, 766.0f, 398.0f };
+            lo.pipHoverZoomRow = HitRect{ 504.0f, 416.0f, 802.0f, 444.0f };
+            lo.pipHoverZoomSliderTrack = HitRect{ 540.0f, 452.0f, 766.0f, 476.0f };
+
             // Appearance left column (178..466)
+            for (int i = 0; i < 2; ++i)
+            {
+                const float x0 = 178.0f + static_cast<float>(i) * 147.0f;
+                lo.texCard[i] = HitRect{ x0, 30.0f, x0 + 141.0f, 76.0f };
+            }
             for (int i = 0; i < 3; ++i)
             {
                 const float x0 = 178.0f + static_cast<float>(i) * 98.0f;
-                lo.texCard[i] = HitRect{ x0, 30.0f, x0 + 92.0f, 76.0f };
                 lo.modeChip[i] = HitRect{ x0, 100.0f, x0 + 92.0f, 124.0f };
                 lo.selIndicatorChip[i] = HitRect{ x0, 210.0f, x0 + 92.0f, 234.0f };
             }
@@ -2396,19 +2551,21 @@ namespace winrings::host
                 if (sz.width > 1.0f && sz.height > 1.0f)
                 {
                     constexpr float boxL = 12.0f;
-                    constexpr float boxT = 9.0f;
+                    constexpr float boxT = 7.0f;
                     constexpr float boxW = 140.0f;
-                    constexpr float boxH = 47.0f;
+                    constexpr float boxH = 46.0f;
                     const float scale = (std::min)(boxW / sz.width, boxH / sz.height);
                     const float dw = sz.width * scale;
                     const float dh = sz.height * scale;
                     const float dx = boxL + (boxW - dw) * 0.5f;
                     const float dy = boxT + (boxH - dh) * 0.5f;
+                    const D2D1_RECT_F logoDst = D2D1::RectF(dx, dy, dx + dw, dy + dh);
                     d2dCtx->DrawBitmap(
                         logoBmp.Get(),
-                        D2D1::RectF(dx, dy, dx + dw, dy + dh),
+                        &logoDst,
                         1.0f,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        nullptr);
                     return;
                 }
             }
@@ -2553,6 +2710,8 @@ namespace winrings::host
                 d2dCtx->DrawLine(D2D1::Point2F(kSidebarW, 0.0f), D2D1::Point2F(kSidebarW, kFooterTop), b.Get(), 1.0f);
 
             DrawWinRingsLogo();
+            if (auto b = mk(RgbF(44, 44, 52)))
+                d2dCtx->DrawLine(D2D1::Point2F(12.0f, 58.5f), D2D1::Point2F(kSidebarW - 12.0f, 58.5f), b.Get(), 1.0f);
 
             const wchar_t* navLabels[kSettingsTabCount] = {
                 L"General",
@@ -2720,7 +2879,7 @@ namespace winrings::host
             (void)eff;
             if (fmtCaption)
             {
-                const wchar_t* ver = L"v4.0.0";
+                const wchar_t* ver = L"v" WINRINGS_PRODUCT_VERSION_SHORT_W;
                 if (auto b = mk(RgbF(132, 132, 144)))
                     d2dCtx->DrawTextW(ver, static_cast<UINT32>(wcslen(ver)), fmtCaption.Get(),
                         D2D1::RectF(kWinW - 76.0f, kFooterTop + 12.0f, kWinW - 18.0f, kWinH - 12.0f), b.Get());
@@ -2735,10 +2894,11 @@ namespace winrings::host
                 return br;
             };
 
+            // 1. LEFT COLUMN — SHORTCUTS (x = 178..466, y = 16..244)
             if (fmtCaption)
             {
                 if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"SHORTCUTS", 9, fmtCaption.Get(), D2D1::RectF(182.0f, 16.0f, 400.0f, 34.0f), b.Get());
+                    d2dCtx->DrawTextW(L"SHORTCUTS", 9, fmtCaption.Get(), D2D1::RectF(182.0f, 16.0f, 390.0f, 34.0f), b.Get());
             }
 
             {
@@ -2753,42 +2913,69 @@ namespace winrings::host
                 }
             }
 
-            const D2D1_ROUNDED_RECT card1 = D2D1::RoundedRect(D2D1::RectF(178.0f, 40.0f, 822.0f, 278.0f), 10.0f, 10.0f);
-            if (auto b = mk(RgbF(33, 33, 38))) d2dCtx->FillRoundedRectangle(card1, b.Get());
-            if (auto b = mk(RgbF(50, 50, 58))) d2dCtx->DrawRoundedRectangle(card1, b.Get(), 1.0f);
+            const D2D1_ROUNDED_RECT card1 = D2D1::RoundedRect(D2D1::RectF(178.0f, 40.0f, 466.0f, 244.0f), 10.0f, 10.0f);
+            if (auto b = mk(RgbF(29, 29, 35))) d2dCtx->FillRoundedRectangle(card1, b.Get());
+            if (auto b = mk(RgbF(45, 45, 54))) d2dCtx->DrawRoundedRectangle(card1, b.Get(), 1.0f);
 
             const size_t tCount = (std::min)(config.triggers.size(), kMaxTriggerBindings);
             if (tCount == 0 && fmtBody)
             {
-                const wchar_t* empty = L"No triggers bound yet. Click + Add above to record a shortcut or mouse button.";
+                const wchar_t* empty = L"No triggers bound. Click + Add above.";
                 if (auto b = mk(RgbF(146, 146, 158)))
                     d2dCtx->DrawTextW(empty, static_cast<UINT32>(wcslen(empty)), fmtBody.Get(),
-                        D2D1::RectF(196.0f, 54.0f, 804.0f, 90.0f), b.Get());
+                        D2D1::RectF(192.0f, 56.0f, 452.0f, 92.0f), b.Get());
             }
             else
             {
-                d2dCtx->PushAxisAlignedClip(D2D1::RectF(180.0f, kShortcutViewportTop, 820.0f, kShortcutViewportBot),
+                d2dCtx->PushAxisAlignedClip(D2D1::RectF(180.0f, kShortcutViewportTop, 464.0f, kShortcutViewportBot),
                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
                 for (size_t i = 0; i < tCount; ++i)
                 {
                     const auto& pr = lo.triggerPill[i];
-                    if (pr.b + 20.0f < kShortcutViewportTop || pr.t > kShortcutViewportBot)
+                    if (pr.b < kShortcutViewportTop || pr.t > kShortcutViewportBot)
                         continue;
 
                     const bool isRec = (recordingIndex == static_cast<int>(i));
                     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(pr.ToD2D(), 7.0f, 7.0f);
-                    if (auto b = mk(isRec ? RgbF(42, 46, 56) : RgbF(42, 42, 48))) d2dCtx->FillRoundedRectangle(rr, b.Get());
-                    if (auto b = mk(isRec ? accentCol : RgbF(58, 58, 66))) d2dCtx->DrawRoundedRectangle(rr, b.Get(), isRec ? 1.4f : 1.0f);
+                    if (auto b = mk(isRec ? RgbF(42, 46, 56) : RgbF(35, 35, 42))) d2dCtx->FillRoundedRectangle(rr, b.Get());
+                    if (auto b = mk(isRec ? accentCol : RgbF(49, 49, 60))) d2dCtx->DrawRoundedRectangle(rr, b.Get(), isRec ? 1.4f : 1.0f);
+
+                    const auto& wb = lo.triggerWarnBadge[i];
+                    const bool hasWarn = (!isRec && wb.r > wb.l);
+                    const float labelRight = isRec
+                        ? (pr.r - 8.0f)
+                        : (hasWarn ? (wb.l - 6.0f) : (lo.triggerProfileBadge[i].l - 6.0f));
 
                     const std::wstring label = isRec
-                        ? L"Recording\u2026 Press key combo, solo Win/Alt, or mouse button"
+                        ? L"Press key or mouse button\u2026"
                         : FormatTriggerBinding(config.triggers[i]);
                     if (fmtBold)
                     {
-                        if (auto b = mk(isRec ? RgbF(248, 250, 255) : RgbF(240, 240, 246)))
+                        if (auto b = mk(isRec ? RgbF(248, 250, 255) : RgbF(238, 240, 246)))
                             d2dCtx->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), fmtBold.Get(),
-                                D2D1::RectF(pr.l + 12.0f, pr.t, lo.triggerProfileBadge[i].l - 8.0f, pr.b), b.Get());
+                                D2D1::RectF(pr.l + 10.0f, pr.t, labelRight, pr.b), b.Get());
+                    }
+
+                    if (hasWarn)
+                    {
+                        const TriggerConflictInfo ci = AnalyzeTriggerConflict(config.triggers[i]);
+                        const float wcx = (wb.l + wb.r) * 0.5f;
+                        const float wcy = (wb.t + wb.b) * 0.5f;
+                        const bool isHovered = (hoverTriggerWarn == static_cast<int>(i));
+                        const D2D1_COLOR_F badgeBg = ci.hasWarning
+                            ? RgbF(230, 154, 46, isHovered ? 0.34f : 0.18f)
+                            : RgbF(138, 142, 158, isHovered ? 0.32f : 0.16f);
+                        const D2D1_COLOR_F badgeFg = ci.hasWarning
+                            ? RgbF(234, 174, 72)
+                            : RgbF(172, 176, 190);
+                        if (auto b = mk(badgeBg))
+                            d2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(wcx, wcy), 7.5f, 7.5f), b.Get());
+                        if (fmtSmallCenter)
+                        {
+                            if (auto b = mk(badgeFg))
+                                d2dCtx->DrawTextW(L"!", 1, fmtSmallCenter.Get(), wb.ToD2D(), b.Get());
+                        }
                     }
 
                     if (!isRec)
@@ -2797,33 +2984,27 @@ namespace winrings::host
                         const D2D1_ROUNDED_RECT pbr = D2D1::RoundedRect(pb.ToD2D(), 6.0f, 6.0f);
                         const std::wstring profId = config.triggers[i].profileId.empty() ? L"default" : config.triggers[i].profileId;
                         const RingProfileConfig& prof = config.ResolveProfile(profId);
-                        if (auto b = mk(RgbF(52, 52, 60))) d2dCtx->FillRoundedRectangle(pbr, b.Get());
-                        if (auto b = mk(RgbF(74, 74, 84))) d2dCtx->DrawRoundedRectangle(pbr, b.Get(), 1.0f);
+                        if (auto b = mk(RgbF(44, 44, 54))) d2dCtx->FillRoundedRectangle(pbr, b.Get());
+                        if (auto b = mk(RgbF(62, 62, 74))) d2dCtx->DrawRoundedRectangle(pbr, b.Get(), 1.0f);
                         const std::wstring pTxt = prof.name + L" \u25BE";
                         if (fmtSmallCenter)
                         {
-                            if (auto b = mk(RgbF(228, 228, 236)))
+                            if (auto b = mk(RgbF(220, 222, 232)))
                                 d2dCtx->DrawTextW(pTxt.c_str(), static_cast<UINT32>(pTxt.size()), fmtSmallCenter.Get(), pb.ToD2D(), b.Get());
                         }
                     }
 
                     const HitRect& rm = lo.triggerRemove[i];
-                    if (auto b = mk(RgbF(44, 44, 50)))
+                    if (auto b = mk(RgbF(42, 42, 50)))
                         d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(rm.ToD2D(), 6.0f, 6.0f), b.Get());
-                    if (auto b = mk(RgbF(190, 190, 200)))
+                    if (auto b = mk(RgbF(58, 58, 70)))
+                        d2dCtx->DrawRoundedRectangle(D2D1::RoundedRect(rm.ToD2D(), 6.0f, 6.0f), b.Get(), 1.0f);
+                    if (auto b = mk(RgbF(176, 178, 190)))
                     {
                         const float cx = (rm.l + rm.r) * 0.5f;
                         const float cy = (rm.t + rm.b) * 0.5f;
-                        d2dCtx->DrawLine(D2D1::Point2F(cx - 3.5f, cy - 3.5f), D2D1::Point2F(cx + 3.5f, cy + 3.5f), b.Get(), 1.3f);
-                        d2dCtx->DrawLine(D2D1::Point2F(cx + 3.5f, cy - 3.5f), D2D1::Point2F(cx - 3.5f, cy + 3.5f), b.Get(), 1.3f);
-                    }
-
-                    const TriggerConflictInfo ci = AnalyzeTriggerConflict(config.triggers[i]);
-                    if (!ci.summary.empty() && fmtCaption)
-                    {
-                        if (auto b = mk(ci.hasWarning ? RgbF(214, 166, 74) : RgbF(138, 138, 150)))
-                            d2dCtx->DrawTextW(ci.summary.c_str(), static_cast<UINT32>(ci.summary.size()), fmtCaption.Get(),
-                                D2D1::RectF(pr.l + 4.0f, pr.b + 2.0f, 804.0f, pr.b + 18.0f), b.Get());
+                        d2dCtx->DrawLine(D2D1::Point2F(cx - 3.2f, cy - 3.2f), D2D1::Point2F(cx + 3.2f, cy + 3.2f), b.Get(), 1.3f);
+                        d2dCtx->DrawLine(D2D1::Point2F(cx + 3.2f, cy - 3.2f), D2D1::Point2F(cx - 3.2f, cy + 3.2f), b.Get(), 1.3f);
                     }
                 }
 
@@ -2831,55 +3012,422 @@ namespace winrings::host
                 if (lo.triggerContentH > sViewH)
                 {
                     if (auto b = mk(RgbF(42, 42, 48)))
-                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(812.0f, kShortcutViewportTop, 815.0f, kShortcutViewportBot), 1.5f, 1.5f), b.Get());
+                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(456.0f, kShortcutViewportTop, 459.0f, kShortcutViewportBot), 1.5f, 1.5f), b.Get());
                     const float thumbH = (std::max)(26.0f, sViewH * (sViewH / lo.triggerContentH));
                     const float maxScroll = lo.triggerContentH - sViewH;
                     const float frac = (maxScroll > 0.0f) ? std::clamp(triggerScrollDip / maxScroll, 0.0f, 1.0f) : 0.0f;
                     const float thumbY = kShortcutViewportTop + frac * (sViewH - thumbH);
                     if (auto b = mk(RgbF(126, 126, 138)))
-                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(812.0f, thumbY, 815.0f, thumbY + thumbH), 1.5f, 1.5f), b.Get());
+                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(456.0f, thumbY, 459.0f, thumbY + thumbH), 1.5f, 1.5f), b.Get());
                 }
 
                 d2dCtx->PopAxisAlignedClip();
             }
 
+            // 2. LEFT COLUMN — ACTIVE BEHAVIOR (Hold | Toggle switch -> gestureTapOpenClose, y = 256..322)
             if (fmtCaption)
             {
                 if (auto b = mk(RgbF(146, 146, 158)))
-                    d2dCtx->DrawTextW(L"BEHAVIOR", 8, fmtCaption.Get(), D2D1::RectF(182.0f, 290.0f, 400.0f, 308.0f), b.Get());
+                    d2dCtx->DrawTextW(L"ACTIVE BEHAVIOR", 15, fmtCaption.Get(), D2D1::RectF(182.0f, 256.0f, 400.0f, 272.0f), b.Get());
             }
 
-            const D2D1_ROUNDED_RECT card2 = D2D1::RoundedRect(D2D1::RectF(178.0f, 312.0f, 822.0f, 504.0f), 10.0f, 10.0f);
-            if (auto b = mk(RgbF(33, 33, 38))) d2dCtx->FillRoundedRectangle(card2, b.Get());
-            if (auto b = mk(RgbF(50, 50, 58))) d2dCtx->DrawRoundedRectangle(card2, b.Get(), 1.0f);
+            {
+                const D2D1_ROUNDED_RECT abCard = D2D1::RoundedRect(D2D1::RectF(178.0f, 276.0f, 466.0f, 322.0f), 10.0f, 10.0f);
+                if (auto b = mk(RgbF(29, 29, 35))) d2dCtx->FillRoundedRectangle(abCard, b.Get());
+                if (auto b = mk(RgbF(45, 45, 54))) d2dCtx->DrawRoundedRectangle(abCard, b.Get(), 1.0f);
 
-            const wchar_t* bLabels[4] = {
-                L"Tap to Open / Close",
+                const D2D1_ROUNDED_RECT track = D2D1::RoundedRect(D2D1::RectF(184.0f, 282.0f, 460.0f, 316.0f), 8.0f, 8.0f);
+                if (auto b = mk(RgbF(20, 20, 25))) d2dCtx->FillRoundedRectangle(track, b.Get());
+                if (auto b = mk(RgbF(43, 44, 54))) d2dCtx->DrawRoundedRectangle(track, b.Get(), 1.0f);
+
+                const bool isToggle = config.gestureTapOpenClose;
+                const HitRect& activeSeg = isToggle ? lo.activeBehaviorToggle : lo.activeBehaviorHold;
+                const D2D1_ROUNDED_RECT activePill = D2D1::RoundedRect(activeSeg.ToD2D(), 6.0f, 6.0f);
+                if (auto b = mk(accentCol)) d2dCtx->FillRoundedRectangle(activePill, b.Get());
+
+                if (fmtSmallCenter)
+                {
+                    if (auto b = mk(isToggle ? RgbF(152, 156, 172) : RgbF(250, 250, 255)))
+                        d2dCtx->DrawTextW(L"Hold", 4, fmtSmallCenter.Get(), lo.activeBehaviorHold.ToD2D(), b.Get());
+                    if (auto b = mk(isToggle ? RgbF(250, 250, 255) : RgbF(152, 156, 172)))
+                        d2dCtx->DrawTextW(L"Toggle", 6, fmtSmallCenter.Get(), lo.activeBehaviorToggle.ToD2D(), b.Get());
+                }
+            }
+
+            // 3. LEFT COLUMN — OPTIONS (all 4 independent toggles, y = 334..506)
+            if (fmtCaption)
+            {
+                if (auto b = mk(RgbF(146, 146, 158)))
+                    d2dCtx->DrawTextW(L"OPTIONS", 7, fmtCaption.Get(), D2D1::RectF(182.0f, 334.0f, 400.0f, 350.0f), b.Get());
+            }
+
+            const D2D1_ROUNDED_RECT optCard = D2D1::RoundedRect(D2D1::RectF(178.0f, 354.0f, 466.0f, 506.0f), 10.0f, 10.0f);
+            if (auto b = mk(RgbF(29, 29, 35))) d2dCtx->FillRoundedRectangle(optCard, b.Get());
+            if (auto b = mk(RgbF(45, 45, 54))) d2dCtx->DrawRoundedRectangle(optCard, b.Get(), 1.0f);
+
+            const wchar_t* optLabels[4] = {
                 L"Hold, Point & Release to Switch",
                 L"Double-Tap for Last 2 Apps",
-                L"Glide Pointer to Window"
+                L"Glide Pointer to Window",
+                L"Click Top App to Hide"
             };
-            const bool bVals[4] = {
-                config.gestureTapOpenClose,
+            const bool optVals[4] = {
                 config.gestureHoldReleaseSwitch,
                 config.doubleTapLastApp,
-                config.pointerFollow
+                config.pointerFollow,
+                config.clickActiveAppToMinimize
             };
             for (int i = 0; i < 4; ++i)
             {
-                const HitRect& br = lo.behaviorRow[i];
+                const HitRect& br = lo.optionRow[i];
                 if (i > 0)
                 {
-                    if (auto b = mk(RgbF(44, 44, 52)))
-                        d2dCtx->DrawLine(D2D1::Point2F(br.l + 14.0f, br.t), D2D1::Point2F(br.r - 14.0f, br.t), b.Get(), 1.0f);
+                    if (auto b = mk(RgbF(42, 42, 52)))
+                        d2dCtx->DrawLine(D2D1::Point2F(br.l + 12.0f, br.t), D2D1::Point2F(br.r - 12.0f, br.t), b.Get(), 1.0f);
                 }
                 if (fmtBody)
                 {
                     if (auto b = mk(RgbF(236, 236, 242)))
-                        d2dCtx->DrawTextW(bLabels[i], static_cast<UINT32>(wcslen(bLabels[i])), fmtBody.Get(),
-                            D2D1::RectF(br.l + 16.0f, br.t, br.r - 72.0f, br.b), b.Get());
+                        d2dCtx->DrawTextW(optLabels[i], static_cast<UINT32>(wcslen(optLabels[i])), fmtBody.Get(),
+                            D2D1::RectF(br.l + 12.0f, br.t, br.r - 56.0f, br.b), b.Get());
                 }
-                DrawTogglePill(br.r - 54.0f, (br.t + br.b) * 0.5f - 10.0f, bVals[i], accentCol);
+                DrawTogglePill(br.r - 48.0f, (br.t + br.b) * 0.5f - 10.0f, optVals[i], accentCol);
+            }
+
+            // 4. RIGHT STAGE — TRUE 1:1 DIP PIP WINDOW PREVIEW & SIZE SLIDER (x = 480..826, y = 16..506)
+            {
+                const D2D1_ROUNDED_RECT sr = D2D1::RoundedRect(D2D1::RectF(kStageL, kStageT, kStageR, kStageB), 12.0f, 12.0f);
+                if (auto b = mk(RgbF(19, 19, 23))) d2dCtx->FillRoundedRectangle(sr, b.Get());
+                if (auto b = mk(RgbF(46, 46, 54))) d2dCtx->DrawRoundedRectangle(sr, b.Get(), 1.0f);
+
+                const double clampedScale = std::clamp(config.thumbnailScale, kMinPipThumbnailScale, kMaxPipThumbnailScale);
+                const double clampedHoverZoom = std::clamp(config.pipHoverZoomScale, kMinPipHoverZoomScale, kMaxPipHoverZoomScale);
+                const PipCardSizeDip realPip = ComputeSinglePipCardSizeDip(clampedScale);
+                const int scalePct = static_cast<int>(std::lround(clampedScale * 100.0));
+                const int hoverPct = static_cast<int>(std::lround(clampedHoverZoom * 100.0));
+                const bool showHoverPreview = config.pipHoverZoomEnabled && (hoverPipPreview || dragSlider == 4);
+                const double activeMult = showHoverPreview ? clampedHoverZoom : 1.0;
+                const double displayRealW = std::round(realPip.width * activeMult);
+                const double displayRealH = std::round(realPip.height * activeMult);
+
+                if (fmtCaption)
+                {
+                    if (auto b = mk(RgbF(146, 146, 158)))
+                        d2dCtx->DrawTextW(L"PIP WINDOW PREVIEW", 18, fmtCaption.Get(),
+                            D2D1::RectF(494.0f, 24.0f, 654.0f, 42.0f), b.Get());
+                }
+
+                // Live 1:1 dimension badge (e.g. "100% · 192×128" or "Hover 125% · 240×160")
+                wchar_t dimBuf[64]{};
+                if (showHoverPreview)
+                {
+                    swprintf_s(dimBuf, L"Hover %d%% \u00B7 %d\u00D7%d", hoverPct,
+                        static_cast<int>(std::lround(displayRealW)),
+                        static_cast<int>(std::lround(displayRealH)));
+                }
+                else
+                {
+                    swprintf_s(dimBuf, L"%d%%  \u00B7  %d\u00D7%d", scalePct,
+                        static_cast<int>(std::lround(realPip.width)),
+                        static_cast<int>(std::lround(realPip.height)));
+                }
+                const D2D1_RECT_F badgeRc = D2D1::RectF(664.0f, 22.0f, 812.0f, 42.0f);
+                const D2D1_ROUNDED_RECT badgeRr = D2D1::RoundedRect(badgeRc, 5.0f, 5.0f);
+                if (auto b = mk(showHoverPreview ? D2D1::ColorF(accentCol.r, accentCol.g, accentCol.b, 0.22f) : RgbF(30, 31, 39)))
+                    d2dCtx->FillRoundedRectangle(badgeRr, b.Get());
+                if (auto b = mk(showHoverPreview ? accentCol : RgbF(48, 50, 62)))
+                    d2dCtx->DrawRoundedRectangle(badgeRr, b.Get(), 1.0f);
+                if (fmtSmallCenter)
+                {
+                    if (auto b = mk(showHoverPreview ? RgbF(248, 250, 255) : RgbF(208, 212, 224)))
+                        d2dCtx->DrawTextW(dimBuf, static_cast<UINT32>(wcslen(dimBuf)), fmtSmallCenter.Get(), badgeRc, b.Get());
+                }
+
+                // True 1:1 Preview Canvas (318 x 276 DIP — fits 150% 288x192 at exact 1:1 real size!)
+                const D2D1_RECT_F canvasRc = lo.pipPreviewCanvas.ToD2D();
+                const D2D1_ROUNDED_RECT canvasRr = D2D1::RoundedRect(canvasRc, 10.0f, 10.0f);
+                if (auto b = mk(RgbF(26, 27, 33))) d2dCtx->FillRoundedRectangle(canvasRr, b.Get());
+                if (auto b = mk(showHoverPreview ? D2D1::ColorF(accentCol.r, accentCol.g, accentCol.b, 0.45f) : RgbF(44, 45, 54)))
+                    d2dCtx->DrawRoundedRectangle(canvasRr, b.Get(), 1.0f);
+
+                d2dCtx->PushAxisAlignedClip(D2D1::RectF(canvasRc.left + 1.0f, canvasRc.top + 1.0f,
+                    canvasRc.right - 1.0f, canvasRc.bottom - 1.0f), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                // Subtle dot grid inside canvas
+                if (auto dotBr = mk(RgbF(255, 255, 255, 0.055f)))
+                {
+                    for (float gx = canvasRc.left + 14.0f; gx < canvasRc.right - 8.0f; gx += 18.0f)
+                    {
+                        for (float gy = canvasRc.top + 14.0f; gy < canvasRc.bottom - 8.0f; gy += 18.0f)
+                            d2dCtx->FillRectangle(D2D1::RectF(gx, gy, gx + 1.5f, gy + 1.5f), dotBr.Get());
+                    }
+                }
+
+                const float stageCx = (canvasRc.left + canvasRc.right) * 0.5f;
+
+                // Subtle radial center-line guide
+                if (auto guideBr = mk(D2D1::ColorF(accentCol.r, accentCol.g, accentCol.b, 0.22f)))
+                {
+                    for (float gy = canvasRc.top + 12.0f; gy < canvasRc.bottom - 12.0f; gy += 10.0f)
+                        d2dCtx->DrawLine(D2D1::Point2F(stageCx, gy), D2D1::Point2F(stageCx, (std::min)(gy + 5.0f, canvasRc.bottom - 12.0f)), guideBr.Get(), 1.0f);
+                }
+
+                // Reference ring top rim at bottom of preview canvas (real ring outer curve reference)
+                const float refOuterR = 149.0f;
+                const float refRingTopY = canvasRc.bottom - 38.0f;
+                const float refCenterY = refRingTopY + refOuterR;
+                const D2D1_ELLIPSE refRingOuter = D2D1::Ellipse(D2D1::Point2F(stageCx, refCenterY), refOuterR, refOuterR);
+                if (auto b = mk(RgbF(34, 37, 46, 0.80f))) d2dCtx->FillEllipse(refRingOuter, b.Get());
+                if (auto b = mk(RgbF(60, 66, 84, 0.90f))) d2dCtx->DrawEllipse(refRingOuter, b.Get(), 1.6f);
+
+                // Reference hovered icon badge on top of the ring arc
+                const float iconCy = refRingTopY + 20.0f;
+                if (auto b = mk(RgbF(245, 184, 61, 0.22f)))
+                    d2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(stageCx, iconCy), 14.0f, 14.0f), b.Get());
+                if (auto b = mk(RgbF(245, 184, 61, 0.85f)))
+                    d2dCtx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(stageCx, iconCy), 14.0f, 14.0f), b.Get(), 1.2f);
+                if (auto b = mk(RgbF(245, 196, 82)))
+                {
+                    d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(stageCx - 6.5f, iconCy - 3.5f, stageCx + 6.5f, iconCy + 5.0f), 2.0f, 2.0f), b.Get());
+                    d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(stageCx - 6.5f, iconCy - 6.0f, stageCx - 1.0f, iconCy - 2.5f), 1.5f, 1.5f), b.Get());
+                }
+
+                // TRUE 1:1 REAL DIP PIP CARD (expands live when hovering the preview canvas or dragging Hover Zoom!)
+                const float maxCanvasW = (canvasRc.right - canvasRc.left) - 16.0f;
+                const float maxCanvasH = (refRingTopY - 14.0f) - (canvasRc.top + 10.0f);
+                float pipW = static_cast<float>(displayRealW);
+                float pipH = static_cast<float>(displayRealH);
+                if (pipW > maxCanvasW || pipH > maxCanvasH)
+                {
+                    const float fit = (std::min)(maxCanvasW / pipW, maxCanvasH / pipH);
+                    pipW = std::round(pipW * fit);
+                    pipH = std::round(pipH * fit);
+                }
+                const float pipBottomY = refRingTopY - 14.0f; // exact 14 DIP ring clearance matching live RingOverlay!
+                const float pipTopY = (std::max)(canvasRc.top + 10.0f, pipBottomY - pipH);
+                const float pipLeftX = std::round(stageCx - pipW * 0.5f);
+                const float pipTopRounded = std::round(pipTopY);
+                const RectD pipCardRectDip{ pipLeftX, pipTopRounded, pipW, pipH };
+                const PipCardAnatomy pipAnat = ComputePipCardAnatomy(pipCardRectDip, false);
+
+                const D2D1_RECT_F cardF = D2D1::RectF(pipLeftX, pipTopRounded, pipLeftX + pipW, pipTopRounded + pipH);
+                const D2D1_ROUNDED_RECT cardRr = D2D1::RoundedRect(cardF, 10.0f, 10.0f);
+
+                // Subtle drop shadow + real WinRings PIP glass card shell
+                if (auto shBr = mk(RgbF(0, 0, 0, 0.35f)))
+                {
+                    d2dCtx->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(cardF.left, cardF.top + 4.0f, cardF.right, cardF.bottom + 5.0f), 10.0f, 10.0f),
+                        shBr.Get());
+                }
+                if (auto b = mk(RgbF(28, 31, 40, 0.96f))) d2dCtx->FillRoundedRectangle(cardRr, b.Get());
+                if (auto b = mk(D2D1::ColorF(accentCol.r, accentCol.g, accentCol.b, 0.85f)))
+                    d2dCtx->DrawRoundedRectangle(cardRr, b.Get(), 1.4f);
+
+                // Header divider line
+                const float hdrBot = static_cast<float>(pipAnat.headerRect.Bottom());
+                if (auto b = mk(RgbF(50, 54, 68)))
+                    d2dCtx->DrawLine(D2D1::Point2F(cardF.left + 1.0f, hdrBot), D2D1::Point2F(cardF.right - 1.0f, hdrBot), b.Get(), 1.0f);
+
+                // Mini app folder icon in header
+                if (auto b = mk(RgbF(245, 192, 74)))
+                {
+                    const D2D1_RECT_F ic = D2D1::RectF(
+                        static_cast<float>(pipAnat.iconRect.left),
+                        static_cast<float>(pipAnat.iconRect.top) + 2.0f,
+                        static_cast<float>(pipAnat.iconRect.Right()),
+                        static_cast<float>(pipAnat.iconRect.Bottom()) - 1.0f);
+                    d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(ic, 2.5f, 2.5f), b.Get());
+                }
+
+                // Header window title
+                if (fmtBody)
+                {
+                    const wchar_t* sampleTitle = L"This PC \u00B7 File Explorer";
+                    if (auto b = mk(RgbF(232, 235, 244)))
+                    {
+                        d2dCtx->DrawTextW(sampleTitle, static_cast<UINT32>(wcslen(sampleTitle)), fmtBody.Get(),
+                            D2D1::RectF(
+                                static_cast<float>(pipAnat.titleRect.left),
+                                static_cast<float>(pipAnat.titleRect.top),
+                                static_cast<float>(pipAnat.titleRect.Right()),
+                                static_cast<float>(pipAnat.titleRect.Bottom())),
+                            b.Get());
+                    }
+                }
+
+                // Top-right close '×' glyph matching real PIP close button anatomy
+                if (auto b = mk(RgbF(168, 174, 190)))
+                {
+                    const float xcx = static_cast<float>(pipAnat.closeBtnRect.left + pipAnat.closeBtnRect.width * 0.5);
+                    const float xcy = static_cast<float>(pipAnat.closeBtnRect.top + pipAnat.closeBtnRect.height * 0.5);
+                    d2dCtx->DrawLine(D2D1::Point2F(xcx - 3.5f, xcy - 3.5f), D2D1::Point2F(xcx + 3.5f, xcy + 3.5f), b.Get(), 1.3f);
+                    d2dCtx->DrawLine(D2D1::Point2F(xcx + 3.5f, xcy - 3.5f), D2D1::Point2F(xcx - 3.5f, xcy + 3.5f), b.Get(), 1.3f);
+                }
+
+                // Inset live-style window viewport mockup
+                const D2D1_RECT_F vp = D2D1::RectF(
+                    static_cast<float>(pipAnat.thumbViewportRect.left),
+                    static_cast<float>(pipAnat.thumbViewportRect.top),
+                    static_cast<float>(pipAnat.thumbViewportRect.Right()),
+                    static_cast<float>(pipAnat.thumbViewportRect.Bottom()));
+                if (auto b = mk(RgbF(18, 21, 28)))
+                    d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(vp, 6.0f, 6.0f), b.Get());
+                if (auto b = mk(RgbF(40, 46, 62)))
+                    d2dCtx->DrawRoundedRectangle(D2D1::RoundedRect(vp, 6.0f, 6.0f), b.Get(), 1.0f);
+
+                // Minimalist inner window skeleton inside viewport so card reads unmistakably as a window preview
+                const float vpW = vp.right - vp.left;
+                const float vpH = vp.bottom - vp.top;
+                if (vpW > 48.0f && vpH > 32.0f)
+                {
+                    if (auto b = mk(RgbF(44, 50, 66)))
+                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(vp.left + 8.0f, vp.top + 8.0f, vp.left + vpW * 0.58f, vp.top + 14.0f), 3.0f, 3.0f), b.Get());
+                    const float gridTop = vp.top + 22.0f;
+                    const float gridBot = vp.bottom - 8.0f;
+                    if (gridBot > gridTop + 10.0f)
+                    {
+                        const float colGap = 6.0f;
+                        const float colW = (vpW - 16.0f - colGap * 2.0f) / 3.0f;
+                        for (int c = 0; c < 3; ++c)
+                        {
+                            const float cl = vp.left + 8.0f + static_cast<float>(c) * (colW + colGap);
+                            if (auto b = mk(RgbF(30, 35, 48)))
+                                d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cl, gridTop, cl + colW, gridBot), 4.0f, 4.0f), b.Get());
+                        }
+                    }
+                }
+
+                d2dCtx->PopAxisAlignedClip();
+
+                // Bottom Controls Card (x = 494..812, y = 334..494): Preview Size + Expand on Hover
+                const D2D1_ROUNDED_RECT slCard = D2D1::RoundedRect(D2D1::RectF(494.0f, 334.0f, 812.0f, 494.0f), 10.0f, 10.0f);
+                if (auto b = mk(RgbF(29, 29, 35))) d2dCtx->FillRoundedRectangle(slCard, b.Get());
+                if (auto b = mk(RgbF(45, 45, 54))) d2dCtx->DrawRoundedRectangle(slCard, b.Get(), 1.0f);
+
+                if (fmtBody)
+                {
+                    if (auto b = mk(RgbF(236, 236, 242)))
+                        d2dCtx->DrawTextW(L"Preview Size", 12, fmtBody.Get(), D2D1::RectF(508.0f, 344.0f, 650.0f, 368.0f), b.Get());
+                }
+
+                // Quick preset chips: 80%, 100%, 125%
+                const int presetPcts[3] = { 80, 100, 125 };
+                const wchar_t* presetLabels[3] = { L"80%", L"100%", L"125%" };
+                for (int i = 0; i < 3; ++i)
+                {
+                    const bool active = (scalePct == presetPcts[i]);
+                    const D2D1_ROUNDED_RECT pr = D2D1::RoundedRect(lo.pipPresetChip[i].ToD2D(), 5.0f, 5.0f);
+                    if (auto b = mk(active ? D2D1::ColorF(accentCol.r, accentCol.g, accentCol.b, 0.24f) : RgbF(38, 39, 48)))
+                        d2dCtx->FillRoundedRectangle(pr, b.Get());
+                    if (auto b = mk(active ? accentCol : RgbF(58, 60, 72)))
+                        d2dCtx->DrawRoundedRectangle(pr, b.Get(), 1.0f);
+                    if (fmtSmallCenter)
+                    {
+                        if (auto b = mk(active ? RgbF(250, 250, 255) : RgbF(170, 174, 188)))
+                            d2dCtx->DrawTextW(presetLabels[i], static_cast<UINT32>(wcslen(presetLabels[i])), fmtSmallCenter.Get(), lo.pipPresetChip[i].ToD2D(), b.Get());
+                    }
+                }
+
+                // Base size slider row: 70% --- [knob] --- 150%
+                if (fmtSmallCenter)
+                {
+                    if (auto b = mk(RgbF(132, 136, 152)))
+                    {
+                        d2dCtx->DrawTextW(L"70%", 3, fmtSmallCenter.Get(), D2D1::RectF(504.0f, 376.0f, 534.0f, 398.0f), b.Get());
+                        d2dCtx->DrawTextW(L"150%", 4, fmtSmallCenter.Get(), D2D1::RectF(770.0f, 376.0f, 804.0f, 398.0f), b.Get());
+                    }
+                }
+
+                {
+                    const HitRect& tr = lo.pipSliderTrack;
+                    const float midY = (tr.t + tr.b) * 0.5f;
+                    const float frac = static_cast<float>(ThumbnailScaleToSliderFraction(clampedScale));
+                    const float kx = tr.l + (tr.r - tr.l) * frac;
+                    if (auto b = mk(RgbF(54, 54, 64)))
+                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.l, midY - 2.0f, tr.r, midY + 2.0f), 2.0f, 2.0f), b.Get());
+                    if (kx > tr.l + 1.0f)
+                    {
+                        if (auto b = mk(accentCol))
+                            d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(tr.l, midY - 2.0f, kx, midY + 2.0f), 2.0f, 2.0f), b.Get());
+                    }
+                    if (auto b = mk(RgbF(248, 248, 252)))
+                        d2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, midY), 6.5f, 6.5f), b.Get());
+                    if (auto b = mk(accentCol))
+                        d2dCtx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, midY), 6.5f, 6.5f), b.Get(), 1.4f);
+                }
+
+                // Divider between Preview Size and Expand on Hover
+                if (auto b = mk(RgbF(44, 45, 55)))
+                    d2dCtx->DrawLine(D2D1::Point2F(508.0f, 408.5f), D2D1::Point2F(798.0f, 408.5f), b.Get(), 1.0f);
+
+                // Expand on Hover toggle row + hover-zoom scaling slider
+                const bool hzOn = config.pipHoverZoomEnabled;
+                const float hzAlpha = hzOn ? 1.0f : 0.42f;
+                if (fmtBody)
+                {
+                    if (auto b = mk(RgbF(236, 236, 242)))
+                        d2dCtx->DrawTextW(L"Expand on Hover", 15, fmtBody.Get(), D2D1::RectF(508.0f, 418.0f, 680.0f, 442.0f), b.Get());
+                }
+                wchar_t hzPctTxt[16]{};
+                swprintf_s(hzPctTxt, L"%d%%", hoverPct);
+                if (fmtCaption)
+                {
+                    if (auto b = mk(RgbF(168, 172, 188, hzAlpha)))
+                        d2dCtx->DrawTextW(hzPctTxt, static_cast<UINT32>(wcslen(hzPctTxt)), fmtCaption.Get(),
+                            D2D1::RectF(704.0f, 418.0f, 750.0f, 442.0f), b.Get());
+                }
+                DrawTogglePill(762.0f, 420.0f, hzOn, accentCol);
+
+                if (fmtSmallCenter)
+                {
+                    if (auto b = mk(RgbF(132, 136, 152, hzAlpha)))
+                    {
+                        d2dCtx->DrawTextW(L"105%", 4, fmtSmallCenter.Get(), D2D1::RectF(502.0f, 452.0f, 536.0f, 476.0f), b.Get());
+                        d2dCtx->DrawTextW(L"150%", 4, fmtSmallCenter.Get(), D2D1::RectF(770.0f, 452.0f, 804.0f, 476.0f), b.Get());
+                    }
+                }
+
+                {
+                    const HitRect& htr = lo.pipHoverZoomSliderTrack;
+                    const float midY = (htr.t + htr.b) * 0.5f;
+                    const float frac = static_cast<float>(PipHoverZoomScaleToSliderFraction(clampedHoverZoom));
+                    const float kx = htr.l + (htr.r - htr.l) * frac;
+                    if (auto b = mk(RgbF(54, 54, 64, hzAlpha)))
+                        d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(htr.l, midY - 2.0f, htr.r, midY + 2.0f), 2.0f, 2.0f), b.Get());
+                    if (kx > htr.l + 1.0f)
+                    {
+                        D2D1_COLOR_F fillC = accentCol;
+                        fillC.a *= hzAlpha;
+                        if (auto b = mk(fillC))
+                            d2dCtx->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(htr.l, midY - 2.0f, kx, midY + 2.0f), 2.0f, 2.0f), b.Get());
+                    }
+                    if (auto b = mk(RgbF(248, 248, 252, hzAlpha)))
+                        d2dCtx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, midY), 6.5f, 6.5f), b.Get());
+                    D2D1_COLOR_F ringC = accentCol;
+                    ringC.a *= hzAlpha;
+                    if (auto b = mk(ringC))
+                        d2dCtx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(kx, midY), 6.5f, 6.5f), b.Get(), 1.4f);
+                }
+            }
+
+            // 5. Floating conflict/usage tooltip when hovering a trigger's '!' badge
+            if (hoverTriggerWarn >= 0 && hoverTriggerWarn < static_cast<int>(tCount) && fmtCaption)
+            {
+                const TriggerConflictInfo ci = AnalyzeTriggerConflict(config.triggers[static_cast<size_t>(hoverTriggerWarn)]);
+                if (!ci.summary.empty())
+                {
+                    const auto& pr = lo.triggerPill[hoverTriggerWarn];
+                    const float tipTop = (pr.b + 28.0f <= 252.0f) ? (pr.b + 4.0f) : (pr.t - 26.0f);
+                    const D2D1_RECT_F tipRc = D2D1::RectF(182.0f, tipTop, 462.0f, tipTop + 22.0f);
+                    const D2D1_ROUNDED_RECT tipRr = D2D1::RoundedRect(tipRc, 6.0f, 6.0f);
+                    if (auto b = mk(RgbF(22, 23, 30, 0.97f))) d2dCtx->FillRoundedRectangle(tipRr, b.Get());
+                    if (auto b = mk(ci.hasWarning ? RgbF(214, 158, 62, 0.85f) : RgbF(84, 88, 104)))
+                        d2dCtx->DrawRoundedRectangle(tipRr, b.Get(), 1.0f);
+                    if (auto b = mk(ci.hasWarning ? RgbF(236, 186, 94) : RgbF(204, 208, 222)))
+                        d2dCtx->DrawTextW(ci.summary.c_str(), static_cast<UINT32>(ci.summary.size()), fmtCaption.Get(),
+                            D2D1::RectF(tipRc.left + 8.0f, tipRc.top + 3.0f, tipRc.right - 8.0f, tipRc.bottom - 2.0f), b.Get());
+                }
             }
         }
 
@@ -3279,12 +3827,11 @@ namespace winrings::host
             }
 
             struct TexOpt { const wchar_t* title; const wchar_t* sub; SurfaceTexture tex; };
-            const TexOpt texOpts[3] = {
-                { L"A4S Acrylic", L"Win11 WCA", SurfaceTexture::A4SAcrylic },
+            const TexOpt texOpts[2] = {
                 { L"Taskbar Glass", L"Host Blur", SurfaceTexture::TaskbarGlass },
                 { L"Matte Tint", L"Zero Blur", SurfaceTexture::PureMatte },
             };
-            for (int i = 0; i < 3; ++i)
+            for (int i = 0; i < 2; ++i)
             {
                 const bool active = (config.surfaceTexture == texOpts[i].tex);
                 const HitRect& cr = lo.texCard[i];
@@ -3725,6 +4272,35 @@ namespace winrings::host
         void ApplySliderAtX(int sliderIdx, float xDip)
         {
             const WindowLayout lo = ComputeLayout();
+            if (sliderIdx == 3)
+            {
+                const HitRect& tr = lo.pipSliderTrack;
+                const float frac = std::clamp((xDip - tr.l) / (tr.r - tr.l), 0.0f, 1.0f);
+                const double nextScale = SliderFractionToThumbnailScale(static_cast<double>(frac));
+                if (std::abs(config.thumbnailScale - nextScale) > 1e-4)
+                {
+                    config.thumbnailScale = nextScale;
+                    CommitGesturesDelta();
+                }
+                return;
+            }
+            if (sliderIdx == 4)
+            {
+                const HitRect& tr = lo.pipHoverZoomSliderTrack;
+                const float frac = std::clamp((xDip - tr.l) / (tr.r - tr.l), 0.0f, 1.0f);
+                const double nextZoom = SliderFractionToPipHoverZoomScale(static_cast<double>(frac));
+                if (std::abs(config.pipHoverZoomScale - nextZoom) > 1e-4)
+                {
+                    config.pipHoverZoomScale = nextZoom;
+                    CommitGesturesDelta();
+                }
+                else
+                {
+                    Invalidate();
+                }
+                return;
+            }
+
             const HitRect& tr = lo.sliderTrack[sliderIdx];
             const float frac = std::clamp((xDip - tr.l) / (tr.r - tr.l), 0.0f, 1.0f);
             const int pct = static_cast<int>(std::lround(frac * 100.0f));
@@ -4209,9 +4785,10 @@ namespace winrings::host
                     return;
 
                 const bool isWeb = (tgt.rfind(L"http://", 0) == 0 || tgt.rfind(L"https://", 0) == 0);
-                const bool isUri = (tgt.rfind(L"ms-settings:", 0) == 0 || tgt.rfind(L"shell:", 0) == 0 || tgt.rfind(L"winrings://", 0) == 0);
+                const bool isAppsFolder = IsShellAppsFolderPath(tgt);
+                const bool isUri = !isAppsFolder && (tgt.rfind(L"ms-settings:", 0) == 0 || tgt.rfind(L"shell:", 0) == 0 || tgt.rfind(L"winrings://", 0) == 0);
                 SlotKind kind = isWeb ? SlotKind::Website : (isUri ? SlotKind::File : SlotKind::App);
-                if (!isWeb && !isUri)
+                if (!isWeb && !isUri && !isAppsFolder)
                 {
                     const DWORD attrs = GetFileAttributesW(tgt.c_str());
                     if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
@@ -4446,26 +5023,83 @@ namespace winrings::host
                         }
                     }
                 }
+                if (lo.activeBehaviorHold.Contains(xDip, yDip))
+                {
+                    CancelCapture();
+                    if (config.gestureTapOpenClose)
+                    {
+                        config.gestureTapOpenClose = false;
+                        CommitGesturesDelta();
+                    }
+                    return;
+                }
+                if (lo.activeBehaviorToggle.Contains(xDip, yDip))
+                {
+                    CancelCapture();
+                    if (!config.gestureTapOpenClose)
+                    {
+                        config.gestureTapOpenClose = true;
+                        CommitGesturesDelta();
+                    }
+                    return;
+                }
                 for (int i = 0; i < 4; ++i)
                 {
-                    if (lo.behaviorRow[i].Contains(xDip, yDip))
+                    if (lo.optionRow[i].Contains(xDip, yDip))
                     {
                         CancelCapture();
-                        if (i == 0) config.gestureTapOpenClose = !config.gestureTapOpenClose;
-                        else if (i == 1) config.gestureHoldReleaseSwitch = !config.gestureHoldReleaseSwitch;
-                        else if (i == 2) config.doubleTapLastApp = !config.doubleTapLastApp;
-                        else config.pointerFollow = !config.pointerFollow;
+                        if (i == 0) config.gestureHoldReleaseSwitch = !config.gestureHoldReleaseSwitch;
+                        else if (i == 1) config.doubleTapLastApp = !config.doubleTapLastApp;
+                        else if (i == 2) config.pointerFollow = !config.pointerFollow;
+                        else config.clickActiveAppToMinimize = !config.clickActiveAppToMinimize;
                         CommitGesturesDelta();
                         return;
                     }
                 }
+                const double pipPresets[3] = { 0.80, 1.00, 1.25 };
+                for (int i = 0; i < 3; ++i)
+                {
+                    if (lo.pipPresetChip[i].Contains(xDip, yDip))
+                    {
+                        CancelCapture();
+                        if (std::abs(config.thumbnailScale - pipPresets[i]) > 1e-4)
+                        {
+                            config.thumbnailScale = pipPresets[i];
+                            CommitGesturesDelta();
+                        }
+                        return;
+                    }
+                }
+                if (lo.pipSliderTrack.Contains(xDip, yDip))
+                {
+                    CancelCapture();
+                    dragSlider = 3;
+                    SetCapture(uiHwnd);
+                    ApplySliderAtX(3, xDip);
+                    return;
+                }
+                if (lo.pipHoverZoomRow.Contains(xDip, yDip))
+                {
+                    CancelCapture();
+                    config.pipHoverZoomEnabled = !config.pipHoverZoomEnabled;
+                    CommitGesturesDelta();
+                    return;
+                }
+                if (config.pipHoverZoomEnabled && lo.pipHoverZoomSliderTrack.Contains(xDip, yDip))
+                {
+                    CancelCapture();
+                    dragSlider = 4;
+                    SetCapture(uiHwnd);
+                    ApplySliderAtX(4, xDip);
+                    return;
+                }
             }
             else if (activeTab == static_cast<int>(SettingsTab::Appearance))
             {
-                const SurfaceTexture texValues[3] = {
-                    SurfaceTexture::A4SAcrylic, SurfaceTexture::TaskbarGlass, SurfaceTexture::PureMatte
+                const SurfaceTexture texValues[2] = {
+                    SurfaceTexture::TaskbarGlass, SurfaceTexture::PureMatte
                 };
-                for (int i = 0; i < 3; ++i)
+                for (int i = 0; i < 2; ++i)
                 {
                     if (lo.texCard[i].Contains(xDip, yDip))
                     {
@@ -4652,8 +5286,9 @@ namespace winrings::host
 
                 if (lo.openConfigBtn.Contains(xDip, yDip))
                 {
-                    config.SaveProfile(curProf->id);
                     const std::wstring cfgFile = SwitcherConfig::ProfileFilePath(curProf->id);
+                    if (GetFileAttributesW(cfgFile.c_str()) == INVALID_FILE_ATTRIBUTES)
+                        config.SaveProfile(curProf->id);
                     const std::wstring params = L"/select,\"" + cfgFile + L"\"";
                     ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
                     return;
@@ -4790,7 +5425,6 @@ namespace winrings::host
                     wchar_t cls[64]{};
                     if (fg && GetClassNameW(fg, cls, _countof(cls)) > 0 &&
                         (wcscmp(cls, WINRINGS_OVERLAY_CLASS_W) == 0 ||
-                         wcscmp(cls, L"WinRings.WcaBackdrop.v1") == 0 ||
                          wcscmp(cls, L"WinRings.ContextFlyout.v1") == 0 ||
                          wcscmp(cls, WINRINGS_THUMBCARD_CLASS_W) == 0))
                     {
@@ -4801,6 +5435,8 @@ namespace winrings::host
                 else
                 {
                     windowActive = true;
+                    if (!modalOpen)
+                        SyncFromDisk(false);
                 }
                 SyncLiveRingPreview();
                 return 0;
@@ -4882,13 +5518,31 @@ namespace winrings::host
                 const bool nextHoverProfileDeleteBtn = (activeTab == 2) &&
                     lo.profileDeleteBtn.r > lo.profileDeleteBtn.l &&
                     lo.profileDeleteBtn.Contains(xDip, yDip);
+                int nextHoverTriggerWarn = -1;
+                if (activeTab == 0 && yDip >= kShortcutViewportTop && yDip <= kShortcutViewportBot)
+                {
+                    const size_t tCount = (std::min)(config.triggers.size(), kMaxTriggerBindings);
+                    for (size_t i = 0; i < tCount; ++i)
+                    {
+                        if (lo.triggerWarnBadge[i].r > lo.triggerWarnBadge[i].l &&
+                            lo.triggerWarnBadge[i].Contains(xDip, yDip))
+                        {
+                            nextHoverTriggerWarn = static_cast<int>(i);
+                            break;
+                        }
+                    }
+                }
+
+                const bool nextHoverPipPreview = (activeTab == 0) && lo.pipPreviewCanvas.Contains(xDip, yDip);
 
                 if (nextHoverNav != hoverNav || nextHoverProfilesCard != hoverProfilesCard ||
                     nextHoverAdd != hoverSidebarAdd || nextHoverProf != hoverSidebarProf ||
                     nextHoverRename != hoverSidebarRename || nextHoverStatus != hoverStatusPill ||
                     nextHoverConfigBtn != hoverConfigBtn ||
                     nextHoverProfileResetBtn != hoverProfileResetBtn ||
-                    nextHoverProfileDeleteBtn != hoverProfileDeleteBtn)
+                    nextHoverProfileDeleteBtn != hoverProfileDeleteBtn ||
+                    nextHoverTriggerWarn != hoverTriggerWarn ||
+                    nextHoverPipPreview != hoverPipPreview)
                 {
                     hoverNav = nextHoverNav;
                     hoverProfilesCard = nextHoverProfilesCard;
@@ -4899,6 +5553,8 @@ namespace winrings::host
                     hoverConfigBtn = nextHoverConfigBtn;
                     hoverProfileResetBtn = nextHoverProfileResetBtn;
                     hoverProfileDeleteBtn = nextHoverProfileDeleteBtn;
+                    hoverTriggerWarn = nextHoverTriggerWarn;
+                    hoverPipPreview = nextHoverPipPreview;
                     Invalidate();
                 }
                 return 0;
@@ -4908,7 +5564,8 @@ namespace winrings::host
                 trackingMouseLeave = false;
                 if (hoverNav != -1 || hoverProfilesCard || hoverSidebarAdd || hoverSidebarProf != -1 ||
                     hoverSidebarRename != -1 || hoverStatusPill || hoverConfigBtn ||
-                    hoverProfileResetBtn || hoverProfileDeleteBtn)
+                    hoverProfileResetBtn || hoverProfileDeleteBtn || hoverTriggerWarn != -1 ||
+                    hoverPipPreview)
                 {
                     hoverNav = -1;
                     hoverProfilesCard = false;
@@ -4919,6 +5576,8 @@ namespace winrings::host
                     hoverConfigBtn = false;
                     hoverProfileResetBtn = false;
                     hoverProfileDeleteBtn = false;
+                    hoverTriggerWarn = -1;
+                    hoverPipPreview = false;
                     Invalidate();
                 }
                 return 0;
@@ -4928,8 +5587,11 @@ namespace winrings::host
                 bool releasedAny = false;
                 if (dragSlider >= 0)
                 {
+                    const bool wasHoverSlider = (dragSlider == 4);
                     dragSlider = -1;
                     releasedAny = true;
+                    if (wasHoverSlider)
+                        Invalidate();
                 }
                 if (dragGenericSlider != SettingId::None)
                 {
@@ -5197,6 +5859,11 @@ namespace winrings::host
     void SettingsHostUi::RefreshExternalConfigFromDisk()
     {
         m_impl->RefreshExternalConfigFromDisk();
+    }
+
+    void SettingsHostUi::NotifyConfigChangedOnDisk()
+    {
+        m_impl->SyncFromDisk(true);
     }
 
     bool SettingsHostUi::HandleHostWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& outResult)

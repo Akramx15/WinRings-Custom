@@ -49,6 +49,7 @@ namespace winrings::host
         void CloseWindow();
         void NotifyHostStatusChanged();
         void RefreshExternalConfigFromDisk();
+        void NotifyConfigChangedOnDisk();
 
         bool HandleHostWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& outResult);
 

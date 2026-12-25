@@ -5,6 +5,7 @@
 #include <functional>
 #include <string>
 
+#include "../shared/MouseSafetyMath.h"
 #include "../shared/WinRingsConfig.h"
 
 namespace winrings
@@ -106,7 +107,8 @@ namespace winrings
         bool m_suspended = false;
         bool m_triggerHeld = false;
         bool m_mouseTrigger = false;
-        bool m_dismissedLockedOnPress = false;
+        DismissedPressSource m_dismissedSource = DismissedPressSource::None;
+        bool m_swallowedLeftDownForChord = false;
         TriggerBinding m_activeBinding{};
 
         bool m_soloModCandidate = false;

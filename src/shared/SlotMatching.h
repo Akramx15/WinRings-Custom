@@ -24,6 +24,26 @@ namespace winrings
         return _wcsicmp(name, L"explorer.exe") == 0;
     }
 
+    inline bool IsWinRingsHostExecutablePath(std::wstring_view path) noexcept
+    {
+        if (path.empty())
+            return false;
+        size_t end = path.size();
+        while (end > 0 && (path[end - 1] == L' ' || path[end - 1] == L'\t' || path[end - 1] == L'"'))
+            --end;
+        size_t start = 0;
+        while (start < end && (path[start] == L' ' || path[start] == L'\t' || path[start] == L'"'))
+            ++start;
+        if (start >= end)
+            return false;
+        const std::wstring_view trimmed = path.substr(start, end - start);
+        const size_t slash = trimmed.find_last_of(L"\\/");
+        const std::wstring_view leaf = (slash != std::wstring_view::npos) ? trimmed.substr(slash + 1) : trimmed;
+        if (leaf.size() != 16) // "WinRingsHost.exe"
+            return false;
+        return _wcsnicmp(leaf.data(), L"WinRingsHost.exe", 16) == 0;
+    }
+
     inline bool IsSystemSettingsExePath(const std::wstring& exePath) noexcept
     {
         if (exePath.empty())
@@ -196,9 +216,143 @@ namespace winrings
         if (kind != SlotKind::App && kind != SlotKind::Script && kind != SlotKind::File)
             return false;
         const std::wstring low = ToLowerFold(TrimCopyW(pathOrUrl));
-        if (low.rfind(L"winrings://", 0) == 0 || low.rfind(L"ms-settings:", 0) == 0)
+        if (low.rfind(L"winrings://", 0) == 0 ||
+            low.rfind(L"ms-settings:", 0) == 0 ||
+            low.rfind(L"shell:", 0) == 0)
             return false;
         return true;
+    }
+
+    inline std::wstring ExtractShellAppsFolderAumid(std::wstring_view pathOrUrl)
+    {
+        const std::wstring trimmed = TrimCopyW(pathOrUrl);
+        constexpr wchar_t kPrefix[] = L"shell:appsfolder\\";
+        constexpr size_t kPrefixLen = _countof(kPrefix) - 1;
+        if (trimmed.size() <= kPrefixLen)
+            return {};
+        const std::wstring head = ToLowerFold(std::wstring_view(trimmed.data(), kPrefixLen));
+        if (head != kPrefix)
+            return {};
+        return TrimCopyW(std::wstring_view(trimmed).substr(kPrefixLen));
+    }
+
+    inline bool IsShellAppsFolderPath(std::wstring_view pathOrUrl)
+    {
+        return !ExtractShellAppsFolderAumid(pathOrUrl).empty();
+    }
+
+    inline std::wstring MakeShellAppsFolderTarget(std::wstring_view aumid)
+    {
+        const std::wstring trimmed = TrimCopyW(aumid);
+        if (trimmed.empty())
+            return {};
+        return L"shell:AppsFolder\\" + trimmed;
+    }
+
+    inline std::wstring ExtractPackageFamilyFromAumid(std::wstring_view aumid)
+    {
+        const std::wstring trimmed = TrimCopyW(aumid);
+        const size_t bang = trimmed.find(L'!');
+        if (bang == std::wstring::npos || bang == 0 || bang + 1 >= trimmed.size())
+            return {};
+        return trimmed.substr(0, bang);
+    }
+
+    inline std::wstring ExtractWindowsAppsPackageFamilyFromPath(std::wstring_view path)
+    {
+        std::wstring norm = NormalizeWindowsSlashes(std::wstring(path));
+        if (norm.empty())
+            return {};
+        const std::wstring low = ToLowerFold(norm);
+        constexpr wchar_t kMarker[] = L"\\windowsapps\\";
+        constexpr size_t kMarkerLen = _countof(kMarker) - 1;
+        const size_t pos = low.find(kMarker);
+        if (pos == std::wstring::npos)
+            return {};
+        const size_t segStart = pos + kMarkerLen;
+        if (segStart >= norm.size())
+            return {};
+        const size_t segEnd = norm.find(L'\\', segStart);
+        const std::wstring pkgFullName = (segEnd != std::wstring::npos)
+            ? norm.substr(segStart, segEnd - segStart)
+            : norm.substr(segStart);
+        if (pkgFullName.empty())
+            return {};
+
+        // MSIX PackageFullName format: <Name>_<Version>_<Arch>_<ResourceId>_<PublisherId> (exact 4 underscores)
+        size_t underscores[4]{};
+        size_t uCount = 0;
+        for (size_t i = 0; i < pkgFullName.size(); ++i)
+        {
+            if (pkgFullName[i] == L'_')
+            {
+                if (uCount >= 4)
+                    return {};
+                underscores[uCount++] = i;
+            }
+        }
+        if (uCount != 4)
+            return {};
+
+        const std::wstring name = pkgFullName.substr(0, underscores[0]);
+        const std::wstring version = pkgFullName.substr(underscores[0] + 1, underscores[1] - underscores[0] - 1);
+        const std::wstring arch = pkgFullName.substr(underscores[1] + 1, underscores[2] - underscores[1] - 1);
+        const std::wstring pubId = pkgFullName.substr(underscores[3] + 1);
+        if (name.empty() || version.empty() || arch.empty() || pubId.size() < 5 || pubId.size() > 32)
+            return {};
+
+        bool hasDot = false;
+        for (wchar_t ch : version)
+        {
+            if (ch == L'.')
+                hasDot = true;
+            else if (ch < L'0' || ch > L'9')
+                return {};
+        }
+        if (!hasDot)
+            return {};
+
+        for (wchar_t ch : pubId)
+        {
+            const bool isAlnum = (ch >= L'0' && ch <= L'9') ||
+                (ch >= L'a' && ch <= L'z') ||
+                (ch >= L'A' && ch <= L'Z');
+            if (!isAlnum)
+                return {};
+        }
+
+        return name + L"_" + pubId;
+    }
+
+    inline std::wstring PreferredPinTargetForRunningApp(const std::wstring& exePath, const std::wstring& aumid)
+    {
+        if (!ExtractPackageFamilyFromAumid(aumid).empty())
+            return MakeShellAppsFolderTarget(aumid);
+        return exePath;
+    }
+
+    inline bool DoesPinnedMsixMatchRunningAumid(
+        std::wstring_view pinTarget,
+        std::wstring_view resolvedPinAumid,
+        std::wstring_view runningAumid)
+    {
+        const std::wstring runAumid = TrimCopyW(runningAumid);
+        if (runAumid.empty())
+            return false;
+
+        const std::wstring explicitPinAumid = ExtractShellAppsFolderAumid(pinTarget);
+        if (!explicitPinAumid.empty())
+            return _wcsicmp(explicitPinAumid.c_str(), runAumid.c_str()) == 0;
+
+        const std::wstring resAumid = TrimCopyW(resolvedPinAumid);
+        if (!resAumid.empty() && _wcsicmp(resAumid.c_str(), runAumid.c_str()) == 0)
+            return true;
+
+        const std::wstring legacyPkgFam = ExtractWindowsAppsPackageFamilyFromPath(pinTarget);
+        if (legacyPkgFam.empty())
+            return false;
+        const std::wstring runPkgFam = ExtractPackageFamilyFromAumid(runAumid);
+        return !runPkgFam.empty() && _wcsicmp(legacyPkgFam.c_str(), runPkgFam.c_str()) == 0;
     }
 
     inline std::wstring FormatCustomIconDisplayName(std::wstring_view iconCacheFile)

@@ -37,20 +37,34 @@ WinRingsSetup.exe (Single-File Installer)
 
 ## 3. Radial Switcher, Live Acrylic Backdrop & DWM Thumbnail Engine
 
-### 3.1 Native A4S WCA Acrylic Backdrop + Antialiased Direct2D Foreground (`RingOverlay.cpp`, `AcrylicBackdrop.cpp`, `RingThemeEngine.h`)
-- **Primary Native A4S Backdrop (`WinRings.WcaBackdrop.v1`):**
-  - Synchronized non-layered `WS_POPUP` (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`) locked immediately behind `WinRings.Overlay.v1`.
-  - Applies the exact A4S-Menu DWM backdrop pipeline (`DWMWA_USE_IMMERSIVE_DARK_MODE = 20`, `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`, `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`, `WCA_FORCE_ACTIVEWINDOW_APPEARANCE = 15`, `WCA_ACCENT_POLICY = 19` with `state = 4`, `flags = 0x13`, `gradientColor = 0x80202020` at default `A4S`, and `BeginBufferedPaint(..., BPPF_ERASE)` transparent 32-bit surface).
-  - Hash-gated `SetWindowRgn` clips the native WCA acrylic to the hollow ring annulus (`CombineRgn` `RGN_DIFF`), curved outer arcs (`CreatePolygonRgn`), window cards, and search/center pills, inset by `1.0 px` on every perimeter.
-- **Antialiased Direct2D + DirectComposition Foreground (`WinRings.Overlay.v1`):**
-  - Renders per-pixel antialiased `2.0 DIP` perimeter edge-bridging, top-lit 3D outer glass bezel gradients, optically recessed 3D inner bevel gradients, soft elevation shadow lips, icons, running dots, hover reveal, and typography via lightweight `IDCompositionDevice` + `IDXGISwapChain1` without painting synthetic noise over the native WCA texture.
-- **Automatic Composition Fallback (`AcrylicBackdrop.cpp`) & Shared Material Engine (`RingThemeEngine.h`):**
-  - If `SetWindowCompositionAttribute` is unavailable, `AcrylicBackdrop.cpp` falls back to `Windows::UI::Composition` `HostBackdropBrush` (`CLSID_D2D1Flood` straight RGBA + `D2D1_BLEND_MODE_COLOR` luminosity pass + `SOURCE_OVER` tint) calibrated within `±1/255` of both live A4S-Menu and Direct2D 1.1 (`SettingsDialog.cpp` 1:1 preview).
-- Honors `disableOpeningAnimation` (frame-0 instant open) as well as Windows `SPI_GETCLIENTAREAANIMATION`.
+### `src/shared/` — Header-Only Pure Logic & Shared Config
+| File | Responsibility |
+| :--- | :--- |
+| `WinRingsIdentity.h` | Product strings, mutexes (`Host`, `Setup`), window classes, message names, version constants (`v4.2.0.0`) |
+| `StandaloneCompat.h` | WinRust / non-Explorer shell detection, live bidirectional Explorer `<->` Standalone switch predicates, and Tier-2 de-elevation launch helpers |
+| `SettingsLayoutMath.h` | Pure preview-stage visibility gating, stage-center physical coordinate math, preview-clamp bounds, active `SetWindowRgn` hit-region math, and sidebar card geometry |
+| `WinRingsApi.h` | Host/Shell command enums, status/pause bits, C ABI (`WinRingsApi`, `WinRings_GetApi`, `WinRings_RunPreview`, `WinRings_StartStandalone`) |
+| `WinRingsDeltaIpc.h` | POD `WinRingsDeltaPacket` (`WM_COPYDATA`), `ApplyDeltaToConfig`, registry System Light/Dark & Accent resolvers |
+| `TriggerModel.h` | Unified `TriggerBinding` (`MouseButton`, `RightLeftChord`, `KeyChord`, `SoloModifier`, `profileId`), key formatting, conflict analyzer |
+| `WinRingsConfig.h` / `.cpp` | Config v6 schema (`SwitcherConfig`, `RingProfileConfig` under `%APPDATA%\WinRings\profiles\<id>.json`, `SMenu`, `SurfaceTexture`, `triggers`, `hiddenFromRing`) + custom fork fields |
+| `RadialMath.h` | Polar sectors, `ComputeRingGeometry`, `ComputeIconArcLayout`, `ComputeWindowOuterArcRects`, `ComputeTitleColumnRects`, hover corridors, safe pointer-glide math |
+| `RingThemeEngine.h` | `SurfaceTexture` (`TaskbarGlass`, `PureMatte`), `disableRingBlur` fast mode, custom surface/accent colors, 3D bezel tokens, `GenerateAcrylicNoiseBgra256()` |
+| `PipLayoutMath.h` / `OrbitalMenuMath.h` / `IconScaleMath.h` / `MouseSafetyMath.h` / `WindowVisibilityMath.h` / `SetupPlanMath.h` | Upstream v4.1/v4.2 pure math modules for curved PIP previews + hover zoom, Orbital Mini-Ring, high-DPI icon scaling/cropping, mouse safety, click-to-hide/foreground promotion, and LZMS setup planning |
+| `SlotMatching.h` / `SearchMatch.h` / `CrashGuard.h` | MSIX AUMID matching, Explorer/Downloads/Recycle Bin matching, debounced refit timing, game mouse-warp suppression, 4-tier search ranking, 3-in-180s crash guard |
 
-### 3.2 Pooled Non-Layered DWM Thumbnail Windows (`DwmThumbPool.cpp`)
-- Windows `DwmRegisterThumbnail` requires the destination `HWND` to be a top-level window and renders poorly or fails on `WS_EX_LAYERED` windows.
-- `DwmThumbPool` pre-allocates up to 9 non-layered top-level tool windows (`WinRings.ThumbHost`) with `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` and positions them synchronously along the outer arc (`RadialMath::ComputeOuterArcAngles`) whenever a multi-window slot is hovered.
+### `src/shell/` — In-Process Explorer or Standalone Module (`WinRingsShell.dll`)
+| File | Responsibility |
+| :--- | :--- |
+| `DllMain.cpp` | Pins DLL module, exports `WinRings_GetApi`, `WinRings_RunPreview`, `WinRings_StartStandalone`, `DllGetClassObject`, `DllCanUnloadNow` |
+| `ShellController.h/.cpp` | Control HWND, `WM_COPYDATA` delta handler, Explorer vs Standalone lifecycle, coordinates `WindowTracker`, `AppIndex`, `SlotModel`, `InputEngine`, `RingOverlay`, `TopBarHook`, `XamlTaskbarCtrl`, `FullWorkAreaCtrl`, `MediaIsland`, `GestureEngine`, `WindowSnapCtrl` |
+| `RingOverlay.h/.cpp` + `ContextFlyout.h/.cpp` | Single-HWND backdrop switcher (`TaskbarComposition` / `MatteDComp`), Direct3D11/Direct2D1/DirectComposition renderer, Orbital Mini-Ring & Direct2D flyout, curved PIP previews, drag-reorder, spring-load pulse, file/URL drop handling |
+| `AcrylicBackdrop.h/.cpp` | `Windows::UI::Composition` `HostBackdropBrush` + D2D1 effect graph powering `TaskbarGlass` |
+| `DwmThumbPool.h/.cpp` | On-demand pool of up to 9 non-layered rounded `HWND`s (`DWMWCP_ROUND`) for `DwmRegisterThumbnail` live previews |
+| `InputEngine.h/.cpp` | `WH_MOUSE_LL` + `WH_KEYBOARD_LL` unified trigger evaluator, solo `Win`/`Alt` with `0xE8` mask-key awareness, `onMediaIslandWheel`, clean click-vs-drag dismiss, type-to-search |
+| `DropTarget.h/.cpp` | COM `IDropTarget` + `IDropSource`/`SHDoDragDrop` (`StartFileDragOut`) |
+| `WindowTracker.h/.cpp` | MRU tracking, MSIX AUMID extraction (`TryGetProcessAumid`), high-DPI icon extraction/caching, `ActivateWindow`, click-to-hide, launch foreground promotion |
+| `SlotModel.h/.cpp` | Merges pins + live groups, MSIX `shell:AppsFolder\<AUMID>` launch & matching, Tier-2 de-elevation (`sihost.exe`/`explorer.exe`, never `TokenLinkedToken`), folder drops, Recycle Bin ops |
+| `AppIndex.h/.cpp` | Background Start Menu `.lnk` + `shell:AppsFolder` indexer and friendly-name cache |
 
 ### 3.3 Bounded Main-Ring Hit-Testing & Submenu Hover-Corridor (`RingOverlay.cpp` & `RadialMath.h`)
 - Main-ring slot hover selection is strictly bounded to the ring annulus and icon band (`dist >= ringDeadzoneDip && dist <= outerRadius + 14 DIP`) so moving the cursor out into empty outer space never accidentally activates an unexpanded slot.

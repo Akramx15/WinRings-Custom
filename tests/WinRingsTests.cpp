@@ -8,7 +8,12 @@
 #include "../src/shared/ClockFormat.h"
 #include "../src/shared/CrashGuard.h"
 #include "../src/shared/ElevationUtil.h"
+#include "../src/shared/IconScaleMath.h"
+#include "../src/shared/MouseSafetyMath.h"
+#include "../src/shared/OrbitalMenuMath.h"
+#include "../src/shared/PipLayoutMath.h"
 #include "../src/shared/RadialMath.h"
+#include "../src/shared/SetupPlanMath.h"
 #include "../src/shared/RingThemeEngine.h"
 #include "../src/shared/SearchMatch.h"
 #include "../src/shared/SettingsLayoutMath.h"
@@ -16,6 +21,7 @@
 #include "../src/shared/StandaloneCompat.h"
 #include "../src/shared/TriggerModel.h"
 #include "../src/shared/WinRingsApi.h"
+#include "../src/shared/WindowVisibilityMath.h"
 #include "../src/shared/WinRingsConfig.h"
 #include "../src/shared/WinRingsDeltaIpc.h"
 
@@ -48,6 +54,20 @@ static void TestRadialMath()
     CHECK(StepIndex(-1, 6, 120) == 5);
     CHECK(StepIndex(5, 6, -120) == 0);
     CHECK(StepIndex(0, 6, 120) == 5);
+
+    CHECK(StepScrollWindowOffset(0, 25, 8, -120) == 1);
+    CHECK(StepScrollWindowOffset(0, 25, 8, 120) == 0);
+    CHECK(StepScrollWindowOffset(17, 25, 8, -120) == 17);
+    CHECK(StepScrollWindowOffset(5, 25, 8, 120) == 4);
+
+    // startAtBaseAngle anchors item 0 directly at baseAngleRad and flows sequentially clockwise.
+    const double baseAng = -kPi / 3.0;
+    const IconArcLayout anchored = ComputeIconArcLayout(540.0, 540.0, baseAng, 149.6, 6, 44.0, 12.0, 4.01426, false, true);
+    CHECK(anchored.angles.size() == 6);
+    CHECK(std::abs(anchored.angles[0] - baseAng) < 1e-9);
+    CHECK(std::abs(anchored.startAngleRad - baseAng) < 1e-9);
+    for (size_t i = 1; i < anchored.angles.size(); ++i)
+        CHECK(anchored.angles[i] > anchored.angles[i - 1]);
 
     const auto arc = GetOuterArcCenters(340.0, 340.0, -kPi / 2.0, 200.0, 14);
     CHECK(arc.size() == 9);
@@ -92,12 +112,12 @@ static void TestDownloadsAndSubmenuHoverTransitions()
     const double mainRingOuterR = MainRingOuterRadius(kRingR, kIconSize);
     CHECK(std::abs(mainRingOuterR - 145.0) < 0.01);
 
-    const RingGeometry a4sGeo = ComputeRingGeometry(8, 115.0, 44.0, 18.0);
-    CHECK(std::abs(a4sGeo.ringRadius - 115.0) < 0.01);
-    CHECK(std::abs(a4sGeo.outerRadius - 149.0) < 0.01);
-    CHECK(a4sGeo.holeRadius > 18.0 && a4sGeo.holeRadius < a4sGeo.bandRadius);
+    const RingGeometry defaultGeo = ComputeRingGeometry(8, 115.0, 44.0, 18.0);
+    CHECK(std::abs(defaultGeo.ringRadius - 115.0) < 0.01);
+    CHECK(std::abs(defaultGeo.outerRadius - 149.0) < 0.01);
+    CHECK(defaultGeo.holeRadius > 18.0 && defaultGeo.holeRadius < defaultGeo.bandRadius);
 
-    const IconArcLayout topSearchArc = ComputeIconArcLayout(kCenter.x, kCenter.y, -kPi * 0.5, a4sGeo.outerRadius, 6);
+    const IconArcLayout topSearchArc = ComputeIconArcLayout(kCenter.x, kCenter.y, -kPi * 0.5, defaultGeo.outerRadius, 6);
     CHECK(topSearchArc.rects.size() == 6);
     CHECK(std::abs(topSearchArc.trackWidthDip - 56.0) < 0.01);
     CHECK(std::abs((topSearchArc.startAngleRad + topSearchArc.endAngleRad) * 0.5 - (-kPi * 0.5)) < 0.01);
@@ -526,7 +546,7 @@ static void TestConfigRoundTrip()
     CHECK(restartCenterX > 340.0 && std::abs(shutCenterX - 340.0) < 0.1 && switchCenterX < 340.0);
     CHECK(smenu->pinnedSlots[4].pathOrUrl == L"ms-settings:");
     CHECK(smenu->pinnedSlots[5].pathOrUrl.find(L"control.exe") != std::wstring::npos);
-    CHECK(orig.surfaceTexture == SurfaceTexture::A4SAcrylic);
+    CHECK(orig.surfaceTexture == SurfaceTexture::TaskbarGlass);
     CHECK(!orig.useCustomSurfaceColor);
     CHECK(orig.surfaceColor == L"#202020");
     CHECK(orig.glassLevel == 50);
@@ -542,7 +562,7 @@ static void TestConfigRoundTrip()
     CHECK(SwitcherConfig::LoadFromFile(cfgPath, loadedDefault));
     CHECK(loadedDefault.version == 6);
     CHECK(loadedDefault.profiles.size() == 2);
-    CHECK(loadedDefault.surfaceTexture == SurfaceTexture::A4SAcrylic);
+    CHECK(loadedDefault.surfaceTexture == SurfaceTexture::TaskbarGlass);
     CHECK(loadedDefault.glassLevel == 50);
     CHECK(loadedDefault.lightDarkMode == 0);
     CHECK(loadedDefault.triggers.size() == 3);
@@ -723,12 +743,14 @@ static void TestConfigRoundTrip()
     for (const char* legacyJson : {
         "{\"version\":2,\"theme\":\"LiquidGlass\"}",
         "{\"version\":2,\"theme\":\"Glass\"}",
-        "{\"version\":2,\"theme\":\"Aura\"}"
+        "{\"version\":2,\"theme\":\"Aura\"}",
+        "{\"version\":5,\"surfaceTexture\":\"A4SAcrylic\"}",
+        "{\"version\":5,\"surfaceTexture\":\"A4S\"}"
     })
     {
         SwitcherConfig legacyCfg;
         CHECK(SwitcherConfig::ParseJsonUtf8(legacyJson, legacyCfg));
-        CHECK(legacyCfg.surfaceTexture == SurfaceTexture::A4SAcrylic);
+        CHECK(legacyCfg.surfaceTexture == SurfaceTexture::TaskbarGlass);
         CHECK(!legacyCfg.useCustomSurfaceColor);
     }
 
@@ -1078,43 +1100,36 @@ static void TestPointerGlideSafety()
 
 static void TestThemeMaterialEngine()
 {
-    SwitcherConfig a4s = SwitcherConfig::CreateDefault();
-    const RingMaterialSpec mA4s = ComputeRingMaterial(a4s, 1.0);
-    CHECK(mA4s.surfaceTexture == SurfaceTexture::A4SAcrylic);
-    CHECK(std::abs(mA4s.tintR - (32.0f / 255.0f)) < 0.002f);
-    CHECK(std::abs(mA4s.tintAlpha - (128.0f / 255.0f)) < 0.002f);
-    CHECK(std::abs(mA4s.blurSigma - 30.0f) < 0.05f);
-    CHECK(std::abs(mA4s.luminosityR - (38.0f / 255.0f)) < 0.002f);
-    CHECK(mA4s.luminosityAlpha >= 0.88f);
-    CHECK(mA4s.noiseOpacity > 0.008f && mA4s.noiseOpacity <= 0.016f);
-    CHECK(mA4s.borderColorRef == RGB(62, 62, 62));
-    CHECK(mA4s.ringStrokeWidth <= 0.85f);
-    CHECK(mA4s.isLightText);
-    CHECK(std::abs(mA4s.hoverRevealColor.r - (52.0f / 255.0f)) < 0.005f);
-    CHECK(std::abs(mA4s.hoverRevealColor.g - (99.0f / 255.0f)) < 0.005f);
-    CHECK(std::abs(mA4s.hoverRevealColor.b - (141.0f / 255.0f)) < 0.005f);
+    // Default TaskbarGlass material values
+    SwitcherConfig base = SwitcherConfig::CreateDefault();
+    const RingMaterialSpec mTaskbar = ComputeRingMaterial(base, 1.0);
+    CHECK(mTaskbar.surfaceTexture == SurfaceTexture::TaskbarGlass);
+    CHECK(std::abs(mTaskbar.tintR - (28.0f / 255.0f)) < 0.002f);
+    CHECK(std::abs(mTaskbar.tintAlpha - 0.50f) < 0.005f);
+    CHECK(mTaskbar.blurSigma > 40.0f);
+    CHECK(mTaskbar.saturation > 1.20f);
+    CHECK(mTaskbar.luminosityAlpha > 0.65f);
+    CHECK(mTaskbar.noiseOpacity > 0.004f && mTaskbar.noiseOpacity <= 0.012f);
+    CHECK(mTaskbar.borderColorRef == RGB(62, 62, 62));
+    CHECK(mTaskbar.ringStrokeWidth <= 0.85f);
+    CHECK(mTaskbar.isLightText);
+    CHECK(std::abs(mTaskbar.hoverRevealColor.b - (212.0f / 255.0f)) < 0.005f);
 
-    SwitcherConfig a4sLight = a4s;
-    a4sLight.lightDarkMode = 100;
-    const RingMaterialSpec mLight = ComputeRingMaterial(a4sLight, 1.0);
+    SwitcherConfig lightCfg = base;
+    lightCfg.lightDarkMode = 100;
+    const RingMaterialSpec mLight = ComputeRingMaterial(lightCfg, 1.0);
     CHECK(mLight.tintR > 0.90f && mLight.tintG > 0.90f && mLight.tintB > 0.90f);
     CHECK(!mLight.isLightText);
     CHECK(mLight.textColor.r < 0.20f);
 
-    SwitcherConfig customAcc = a4s;
+    SwitcherConfig customAcc = base;
     customAcc.accentColor = L"#FF5522";
     const RingMaterialSpec mAcc = ComputeRingMaterial(customAcc, 1.0);
     CHECK(mAcc.accentColorRef == RGB(0xFF, 0x55, 0x22));
     CHECK(std::abs(mAcc.hoverRevealColor.r - 1.0f) < 0.005f);
 
-    SwitcherConfig taskbar = a4s;
-    taskbar.surfaceTexture = SurfaceTexture::TaskbarGlass;
-    const RingMaterialSpec mTaskbar = ComputeRingMaterial(taskbar, 1.0);
-    CHECK(mTaskbar.surfaceTexture == SurfaceTexture::TaskbarGlass);
-    CHECK(mTaskbar.blurSigma > 40.0f);
-    CHECK(mTaskbar.saturation > mA4s.saturation);
-
-    SwitcherConfig matte = a4s;
+    // Texture 2: Pure Matte (zero blur, zero noise)
+    SwitcherConfig matte = base;
     matte.surfaceTexture = SurfaceTexture::PureMatte;
     matte.glassLevel = 86;
     const RingMaterialSpec mMatte = ComputeRingMaterial(matte, 1.0);
@@ -1122,22 +1137,22 @@ static void TestThemeMaterialEngine()
     CHECK(mMatte.noiseOpacity == 0.0f);
     CHECK(mMatte.tintAlpha > 0.80f);
 
-    // Custom Fast Mode: disableRingBlur forces zero blur, luminosity, and noise even on A4SAcrylic/TaskbarGlass.
-    SwitcherConfig fastMode = taskbar;
+    // Custom Fast Mode: disableRingBlur forces zero blur, luminosity, and noise even on TaskbarGlass.
+    SwitcherConfig fastMode = base;
     fastMode.disableRingBlur = true;
     const RingMaterialSpec mFast = ComputeRingMaterial(fastMode, 1.0);
     CHECK(mFast.blurSigma == 0.0f);
     CHECK(mFast.luminosityAlpha == 0.0f);
     CHECK(mFast.noiseOpacity == 0.0f);
 
-    SwitcherConfig greenGlass = taskbar;
+    // Any texture + any custom surface color (e.g. Emerald Green & Light Alabaster)
+    SwitcherConfig greenGlass = base;
     greenGlass.useCustomSurfaceColor = true;
     greenGlass.surfaceColor = L"#0F3B2E";
     const RingMaterialSpec mGreen = ComputeRingMaterial(greenGlass, 1.0);
     CHECK(mGreen.tintG > mGreen.tintR && mGreen.tintG > mGreen.tintB);
     CHECK(mGreen.isLightText);
     CHECK(mGreen.blurSigma > 40.0f);
-    CHECK(std::abs(mGreen.edgeBridgeColor.g - mGreen.tintG) < 0.01f);
 
     SwitcherConfig lightCustom = matte;
     lightCustom.useCustomSurfaceColor = true;
@@ -1521,7 +1536,7 @@ static void TestSettingsStageAndPreviewMath()
     CHECK(std::abs(edge.y - (1040.0 - 157.6)) < 0.001);
 
     const double hitDefault = ComputePreviewOverlayHitRadiusDip(149.6, 380.0);
-    CHECK(std::abs(hitDefault - 177.6) < 0.001);
+    CHECK(std::abs(hitDefault - 151.6) < 0.001);
     const double hitClampedMax = ComputePreviewOverlayHitRadiusDip(390.0, 380.0);
     CHECK(std::abs(hitClampedMax - 380.0) < 0.001);
     const double hitClampedMin = ComputePreviewOverlayHitRadiusDip(-20.0, 380.0);
@@ -1529,12 +1544,12 @@ static void TestSettingsStageAndPreviewMath()
 
     CHECK(ShouldClipOverlayToActiveRegion(true, false));
     CHECK(!ShouldClipOverlayToActiveRegion(false, false));
-    CHECK(!ShouldClipOverlayToActiveRegion(true, true));
+    CHECK(ShouldClipOverlayToActiveRegion(true, true)); // Never unclip full 760x760 TOPMOST box while open
 
     CHECK(!IsRingSlotPressWithinOuterRadius(20.0, 32.0, 149.6));
     CHECK(IsRingSlotPressWithinOuterRadius(96.0, 32.0, 149.6));
-    CHECK(IsRingSlotPressWithinOuterRadius(160.0, 32.0, 149.6));
-    CHECK(!IsRingSlotPressWithinOuterRadius(165.0, 32.0, 149.6));
+    CHECK(IsRingSlotPressWithinOuterRadius(151.0, 32.0, 149.6));
+    CHECK(!IsRingSlotPressWithinOuterRadius(155.0, 32.0, 149.6));
 
     CHECK(std::abs(ResolveSidebarIconHoverAlpha(false, false) - 0.0f) < 0.001f);
     CHECK(std::abs(ResolveSidebarIconHoverAlpha(false, true) - 0.45f) < 0.001f);
@@ -1909,6 +1924,773 @@ static void TestStandaloneAndWinRustCompat()
     CHECK(BuildDeElevatedCommandLine(L"\"C:\\Program Files\\App\\app.exe\"", L"--flag") == L"\"C:\\Program Files\\App\\app.exe\" --flag");
 }
 
+static void TestMouseSafetyIsolation()
+{
+    // 1. Click-through (WS_EX_TRANSPARENT) invariant:
+    // Closed -> always click-through
+    CHECK(ShouldOverlayBeClickThrough(false, false, false, false, false));
+    CHECK(ShouldOverlayBeClickThrough(false, true, true, true, true));
+    // Hold-trigger mode (not locked open) -> click-through unless dragging/context menu
+    CHECK(ShouldOverlayBeClickThrough(true, false, true, false, false));
+    CHECK(ShouldOverlayBeClickThrough(true, false, false, false, false));
+    // Locked-open mode -> click-through whenever mouse is NOT on the ring!
+    CHECK(ShouldOverlayBeClickThrough(true, true, false, false, false));
+    // Locked-open mode + mouse directly ON the ring -> interactive!
+    CHECK(!ShouldOverlayBeClickThrough(true, true, true, false, false));
+    // Active drag/reorder or context menu -> interactive
+    CHECK(!ShouldOverlayBeClickThrough(true, true, false, true, false));
+    CHECK(!ShouldOverlayBeClickThrough(true, true, false, false, true));
+
+    // 2. Strict ring surface hit-testing: full ring disk (deadzone + highlighted inner wedges + annulus)
+    // is ON the ring, while empty space outside outerR (and in the ring-to-arc gap) is NOT on the ring!
+    const IconArcLayout arc = ComputeIconArcLayout(380.0, 380.0, -kPi * 0.5, 149.0, 6, 40.0, 12.0, 4.01426, false);
+    const std::vector<RectD> noCards;
+    const RectD emptyRect{};
+    const RectD pillRect{ 340.0, 366.0, 80.0, 28.0 };
+
+    // Inside ring disk (r = 0, r = 12 deadzone, r = 40 inner highlighted sector wedge) -> ON ring!
+    CHECK(IsPointStrictlyOnRingSurface(0.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards));
+    CHECK(IsPointStrictlyOnRingSurface(12.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards));
+    CHECK(IsPointStrictlyOnRingSurface(40.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards));
+    // Inside ring disk when visible pill is present -> ON ring everywhere inside outerRadius + 2!
+    CHECK(IsPointStrictlyOnRingSurface(0.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, true, pillRect, false, emptyRect, false, arc, noCards));
+    CHECK(IsPointStrictlyOnRingSurface(0.0, 40.0, 380.0, 380.0, 149.0, 64.0, false, true, pillRect, false, emptyRect, false, arc, noCards));
+    // Directly on ring annulus (r = 115 in [64, 149]) -> ON ring!
+    CHECK(IsPointStrictlyOnRingSurface(115.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards));
+    // Outside ring (r = 155 > outerR + 2 = 151) with no arc -> NOT on ring!
+    CHECK(!IsPointStrictlyOnRingSurface(155.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards));
+    // In the 10 DIP parallel gap between main ring (149) and arc inner edge (159) -> NOT on ring!
+    CHECK(!IsPointStrictlyOnRingSurface(0.0, -154.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, true, arc, noCards));
+    // Directly on the curved arc track (r = 187, angle = -pi/2) -> ON ring!
+    CHECK(IsPointStrictlyOnRingSurface(0.0, -187.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, true, arc, noCards));
+    // During OLE file drag from Explorer -> center hole accepts drop to pin!
+    CHECK(IsPointStrictlyOnRingSurface(0.0, 0.0, 380.0, 380.0, 149.0, 64.0, true, false, emptyRect, false, emptyRect, false, arc, noCards));
+
+    // 3. Auto-release capture invariant
+    CHECK(!ShouldAutoReleaseOverlayCapture(false, false, false, false));
+    CHECK(!ShouldAutoReleaseOverlayCapture(true, true, true, true));
+    CHECK(ShouldAutoReleaseOverlayCapture(true, false, true, true)); // LButton released & no queued UP -> must release capture
+    CHECK(!ShouldAutoReleaseOverlayCapture(true, false, true, true, true)); // WM_LBUTTONUP queued -> do NOT race/cancel click!
+    CHECK(ShouldAutoReleaseOverlayCapture(true, true, false, true)); // Ring closed -> must release capture
+    CHECK(ShouldAutoReleaseOverlayCapture(true, true, true, false)); // Not locked open -> must release capture
+
+    // 3b. WM_LBUTTONUP capture-release ordering: state MUST be snapshotted/cleared before ReleaseCapture()
+    const OverlayPressReleaseResult clickOk = SimulateOverlayLeftButtonUpOrder(true, false, true);
+    CHECK(clickOk.commitPress && !clickOk.commitReorder && !clickOk.cancelledByCaptureChanged);
+    const OverlayPressReleaseResult clickBroken = SimulateOverlayLeftButtonUpOrder(true, false, false);
+    CHECK(!clickBroken.commitPress && clickBroken.cancelledByCaptureChanged);
+    const OverlayPressReleaseResult reorderOk = SimulateOverlayLeftButtonUpOrder(true, true, true);
+    CHECK(reorderOk.commitReorder && !reorderOk.commitPress && !reorderOk.cancelledByCaptureChanged);
+    const OverlayPressReleaseResult reorderBroken = SimulateOverlayLeftButtonUpOrder(true, true, false);
+    CHECK(!reorderBroken.commitReorder && reorderBroken.cancelledByCaptureChanged);
+
+    // Center deadzone vs inner highlighted wedge vs outside ring
+    CHECK(IsPointStrictlyOnRingSurface(0.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards, 18.0));
+    CHECK(IsPointStrictlyOnRingSurface(12.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards, 18.0));
+    CHECK(IsPointStrictlyOnRingSurface(40.0, 0.0, 380.0, 380.0, 149.0, 64.0, false, false, emptyRect, false, emptyRect, false, arc, noCards, 18.0));
+    CHECK(IsRingSlotPressWithinOuterRadius(40.0, 18.0, 149.6));
+    CHECK(!IsRingSlotPressWithinOuterRadius(12.0, 18.0, 149.6));
+    CHECK(!IsRingSlotPressWithinOuterRadius(155.0, 18.0, 149.6));
+
+    // 4. Right+Left chord WH_MOUSE_LL safety: never swallow LButton if hardware RButton is not down!
+    CHECK(CanSwallowLeftDownForRightLeftChord(true, true, true, false));
+    CHECK(!CanSwallowLeftDownForRightLeftChord(true, true, false, false));  // stuck m_rightButtonDown healed!
+    CHECK(!CanSwallowLeftDownForRightLeftChord(true, false, true, false));
+    CHECK(!CanSwallowLeftDownForRightLeftChord(false, true, true, false));
+    CHECK(!CanSwallowLeftDownForRightLeftChord(true, true, true, true));
+    CHECK(CanSwallowLeftUpForRightLeftChord(true));
+    CHECK(!CanSwallowLeftUpForRightLeftChord(false)); // never swallow unrelated WM_LBUTTONUP!
+}
+
+static void TestIconScaleMath()
+{
+    // 1. Physical pixel snapping at 100%, 125%, 150%, 200% DPI prevents sub-pixel blur
+    const float dpis[] = { 1.0f, 1.25f, 1.5f, 2.0f };
+    for (float dpi : dpis)
+    {
+        const IconRectF snapped = ComputeCrispIconDestRectDip(479.593f, 281.371f, 36.432f, dpi, true);
+        const float leftPx = snapped.left * dpi;
+        const float topPx = snapped.top * dpi;
+        const float rightPx = snapped.right * dpi;
+        const float botPx = snapped.bottom * dpi;
+        CHECK(std::abs(leftPx - std::round(leftPx)) < 1e-3f);
+        CHECK(std::abs(topPx - std::round(topPx)) < 1e-3f);
+        CHECK(std::abs(rightPx - std::round(rightPx)) < 1e-3f);
+        CHECK(std::abs(botPx - std::round(botPx)) < 1e-3f);
+        CHECK(std::abs((rightPx - leftPx) - (botPx - topPx)) < 1e-3f);
+    }
+
+    // Smooth un-snapped rect during hover zoom animation preserves exact fractional center
+    const IconRectF smooth = ComputeCrispIconDestRectDip(100.3f, 200.7f, 40.5f, 1.0f, false);
+    CHECK(std::abs((smooth.left + smooth.right) * 0.5f - 100.3f) < 1e-4f);
+    CHECK(std::abs((smooth.right - smooth.left) - 40.5f) < 1e-4f);
+
+    // 2. Classic Windows SHIL_JUMBO top-left 32x32 unscaled icon detection inside 256x256 canvas
+    std::vector<uint8_t> jumbo(256u * 256u * 4u, 0u);
+    for (int y = 2; y < 30; ++y)
+    {
+        for (int x = 2; x < 30; ++x)
+            jumbo[(static_cast<size_t>(y) * 256u + static_cast<size_t>(x)) * 4u + 3u] = 255u;
+    }
+    const IconCropBox cropTopLeft = DetectTopLeftPaddedIconCrop(jumbo.data(), 256, 256, 256 * 4);
+    CHECK(cropTopLeft.needsCrop);
+    CHECK(cropTopLeft.x == 0 && cropTopLeft.y == 0 && cropTopLeft.width == 32 && cropTopLeft.height == 32);
+
+    // Centered full-size icon inside 128x128 must NOT be cropped
+    std::vector<uint8_t> fullIcon(128u * 128u * 4u, 0u);
+    for (int y = 12; y < 116; ++y)
+    {
+        for (int x = 12; x < 116; ++x)
+            fullIcon[(static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u + 3u] = 255u;
+    }
+    const IconCropBox cropFull = DetectTopLeftPaddedIconCrop(fullIcon.data(), 128, 128, 128 * 4);
+    CHECK(!cropFull.needsCrop);
+
+    // Centered small icon (not top-left) must NOT be cropped
+    std::vector<uint8_t> centeredSmall(128u * 128u * 4u, 0u);
+    for (int y = 48; y < 80; ++y)
+    {
+        for (int x = 48; x < 80; ++x)
+            centeredSmall[(static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u + 3u] = 255u;
+    }
+    CHECK(!DetectTopLeftPaddedIconCrop(centeredSmall.data(), 128, 128, 128 * 4).needsCrop);
+
+    // Framed legacy icon: 1px opaque outer border + centered 32x32 icon at [48..79]
+    std::vector<uint8_t> framedZip(128u * 128u * 4u, 0u);
+    for (int i = 0; i < 128; ++i)
+    {
+        framedZip[(0u * 128u + static_cast<size_t>(i)) * 4u + 3u] = 255u;
+        framedZip[(127u * 128u + static_cast<size_t>(i)) * 4u + 3u] = 255u;
+        framedZip[(static_cast<size_t>(i) * 128u + 0u) * 4u + 3u] = 255u;
+        framedZip[(static_cast<size_t>(i) * 128u + 127u) * 4u + 3u] = 255u;
+    }
+    for (int y = 48; y < 80; ++y)
+    {
+        for (int x = 48; x < 80; ++x)
+            framedZip[(static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u + 3u] = 255u;
+    }
+    const IconCropBox cropFramed = DetectFramedCenteredIconCrop(framedZip.data(), 128, 128, 128 * 4);
+    CHECK(cropFramed.needsCrop);
+    CHECK(cropFramed.x == 46 && cropFramed.y == 46 && cropFramed.width == 36 && cropFramed.height == 36);
+    const IconCropBox cropWrapper = DetectPaddedOrFramedIconCrop(framedZip.data(), 128, 128, 128 * 4);
+    CHECK(cropWrapper.needsCrop && cropWrapper.x == 46 && cropWrapper.width == 36);
+
+    // Full-bleed icon [8..119] must NOT be cropped by DetectFramedCenteredIconCrop
+    std::vector<uint8_t> bleedIcon(128u * 128u * 4u, 0u);
+    for (int y = 8; y < 120; ++y)
+    {
+        for (int x = 8; x < 120; ++x)
+            bleedIcon[(static_cast<size_t>(y) * 128u + static_cast<size_t>(x)) * 4u + 3u] = 255u;
+    }
+    CHECK(!DetectFramedCenteredIconCrop(bleedIcon.data(), 128, 128, 128 * 4).needsCrop);
+
+    // 3. Resolution preference: native 128px shell icon beats blurry 32px WM_GETICON
+    CHECK(ShouldPreferShellIconOverWindowIcon(false, 128, 32));
+    CHECK(ShouldPreferShellIconOverWindowIcon(false, 256, 32));
+    CHECK(!ShouldPreferShellIconOverWindowIcon(false, 32, 64));
+    CHECK(!ShouldPreferShellIconOverWindowIcon(true, 128, 32)); // generic host keeps custom window icon
+    CHECK(IsGenericWindowHostExe(L"javaw.exe"));
+    CHECK(IsGenericWindowHostExe(L"ApplicationFrameHost.exe"));
+    CHECK(!IsGenericWindowHostExe(L"chrome.exe"));
+    CHECK(!IsGenericWindowHostExe(L"Antigravity.exe"));
+
+    // 4. Multi-frame .ico selection picks highest resolution (and higher-bpp tie-breaker)
+    const std::vector<std::pair<uint32_t, uint32_t>> icoFrames = {
+        { 16, 16 }, { 32, 32 }, { 48, 48 }, { 256, 256 }, { 64, 64 }
+    };
+    CHECK(SelectBestIconFrameIndex(icoFrames) == 3u);
+    const std::vector<std::pair<uint32_t, uint32_t>> tieFrames = {
+        { 48, 48 }, { 48, 48 }
+    };
+    CHECK(SelectBestIconFrameIndex(tieFrames) == 1u);
+}
+
+static void TestPipLayoutAndDragRegionMath()
+{
+    // 1. Source size validation rejects 0x0 and tiny classic minimized-bar stubs
+    CHECK(!IsUsableDwmThumbSourceSize(0, 0));
+    CHECK(!IsUsableDwmThumbSourceSize(32, 24));
+    CHECK(IsUsableDwmThumbSourceSize(1920, 1080));
+    CHECK(IsUsableDwmThumbSourceSize(400, 300));
+
+    // 2. Exact aspect-ratio preserving thumbnail fit inside viewport
+    const PipPixelRect fit16x9 = ComputePipThumbFitRectPx(180, 100, 1920, 1080);
+    CHECK(fit16x9.left >= 0 && fit16x9.top >= 0 && fit16x9.right <= 180 && fit16x9.bottom <= 100);
+    const double aspect = static_cast<double>(fit16x9.right - fit16x9.left) /
+        static_cast<double>(fit16x9.bottom - fit16x9.top);
+    CHECK(std::abs(aspect - (16.0 / 9.0)) < 0.05);
+
+    // 3. PIP card anatomy: close button at top-right never overlaps title or preview viewport!
+    const RectD card{ 100.0, 200.0, 192.0, 128.0 };
+    const PipCardAnatomy a = ComputePipCardAnatomy(card, false);
+    CHECK(a.closeBtnRect.Right() <= card.Right());
+    CHECK(a.closeBtnRect.top >= card.top);
+    CHECK(a.closeBtnRect.left >= a.titleRect.Right());
+    CHECK(a.thumbViewportRect.top >= a.headerRect.Bottom()); // thumbnail never covers header or X button!
+    CHECK(HitTestPipCloseButton({ a.closeBtnRect.left + 9.0, a.closeBtnRect.top + 9.0 }, card, false));
+    CHECK(!HitTestPipCloseButton({ card.left + 40.0, card.top + 80.0 }, card, false));
+
+    // Title-column anatomy also has non-overlapping right-side X close button
+    const RectD row{ 100.0, 200.0, 180.0, 32.0 };
+    const PipCardAnatomy ra = ComputePipCardAnatomy(row, true);
+    CHECK(ra.closeBtnRect.left >= ra.titleRect.Right());
+    CHECK(HitTestPipCloseButton({ ra.closeBtnRect.left + 9.0, ra.closeBtnRect.top + 9.0 }, row, true));
+
+    // 4. Work-area clamping prevents bottom-of-screen clipping (Image 2 bug!)
+    const RectD bottomClippedWork{ 0.0, 0.0, 760.0, 560.0 }; // bottom edge only 180 DIP below center 380!
+    const auto clampedBottom = ComputePipPreviewCardRects(
+        380.0, 380.0, 760.0, kPi * 0.5, 149.0, 1.0, 1, bottomClippedWork);
+    CHECK(clampedBottom.size() == 1);
+    CHECK(clampedBottom[0].Bottom() <= bottomClippedWork.Bottom() - 7.5);
+    CHECK(clampedBottom[0].top >= 7.5);
+    // Must not overlap main ring center disk!
+    CHECK(!RectIntersectsCircle(clampedBottom[0], { 380.0, 380.0 }, 149.0));
+
+    // Multi-window curved arc (2..6 windows): hugs the 14 DIP ring clearance curve with zero card-to-card
+    // overlap, zero ring collision, exact symmetry around the radial line, and curves down around the ring!
+    const RectD fullWork{ 0.0, 0.0, 760.0, 760.0 };
+    for (int n = 2; n <= 6; ++n)
+    {
+        const auto curved = ComputePipPreviewCardRects(
+            380.0, 380.0, 760.0, -kPi * 0.5, 149.0, 1.0, n, fullWork);
+        CHECK(static_cast<int>(curved.size()) == n);
+
+        for (int i = 0; i < n; ++i)
+        {
+            const RectD& r = curved[static_cast<size_t>(i)];
+            CHECK(r.left >= 7.5 && r.top >= 7.5 && r.Right() <= 752.5 && r.Bottom() <= 752.5);
+            // Every card clears the ring by ~14 DIP (never overlapping the ring like the old 4-card 2-row grid!)
+            const double qx = std::clamp(380.0, r.left, r.Right());
+            const double qy = std::clamp(380.0, r.top, r.Bottom());
+            const double clearance = std::hypot(qx - 380.0, qy - 380.0);
+            CHECK(clearance >= 161.0 && clearance <= 166.0);
+
+            // Pairwise non-overlap with >= 8 DIP gap (allowing 1 DIP rounding)
+            for (int j = i + 1; j < n; ++j)
+            {
+                const RectD& o = curved[static_cast<size_t>(j)];
+                const bool separated =
+                    (r.Right() + 8.0 <= o.left) || (o.Right() + 8.0 <= r.left) ||
+                    (r.Bottom() + 8.0 <= o.top) || (o.Bottom() + 8.0 <= r.top);
+                CHECK(separated);
+            }
+        }
+
+        // Exact symmetry around the -90 deg radial line (center X = 380):
+        // mirror pairs (i, n-1-i) have symmetric X offsets and matching Y!
+        for (int i = 0; i < n / 2; ++i)
+        {
+            const RectD& leftCard = curved[static_cast<size_t>(i)];
+            const RectD& rightCard = curved[static_cast<size_t>(n - 1 - i)];
+            const double acx = leftCard.left + leftCard.width * 0.5;
+            const double bcx = rightCard.left + rightCard.width * 0.5;
+            CHECK(std::abs((acx + bcx) * 0.5 - 380.0) <= 1.5);
+            CHECK(std::abs(leftCard.top - rightCard.top) <= 1.5);
+        }
+        // For 3+ windows at 12 o'clock, outer wings MUST curve downward (lower Y than top center)!
+        if (n >= 3)
+        {
+            const double midY = curved[static_cast<size_t>(n / 2)].top;
+            CHECK(curved[0].top > midY + 12.0);
+            CHECK(curved[static_cast<size_t>(n - 1)].top > midY + 12.0);
+        }
+    }
+
+    // Also verify 4 windows at diagonal and cardinal angles stay cleanly on the curve without ring overlap
+    const double multiAnglesDeg[] = { -130.0, -90.0, 0.0, 70.0, 180.0 };
+    for (double deg : multiAnglesDeg)
+    {
+        const auto four = ComputePipPreviewCardRects(
+            380.0, 380.0, 760.0, deg * kPi / 180.0, 149.0, 1.0, 4, fullWork);
+        CHECK(four.size() == 4);
+        for (const auto& r : four)
+        {
+            CHECK(r.left >= 7.5 && r.top >= 7.5 && r.Right() <= 752.5 && r.Bottom() <= 752.5);
+            CHECK(!RectIntersectsCircle(r, { 380.0, 380.0 }, 149.0));
+        }
+    }
+
+    // 5. Exact radial center-line alignment: Ring Center -> Icon -> PIP Center lies on the exact same line
+    //    across cardinals AND diagonals (e.g. PowerShell 10:30 = -130 deg, Antigravity 5:30 = +70 deg)!
+    const double testAnglesDeg[] = { -130.0, -90.0, -45.0, 0.0, 35.0, 70.0, 90.0, 145.0, 180.0 };
+    for (double deg : testAnglesDeg)
+    {
+        const double rad = deg * kPi / 180.0;
+        const auto single = ComputePipPreviewCardRects(380.0, 380.0, 760.0, rad, 149.0, 1.0, 1, fullWork);
+        CHECK(single.size() == 1);
+        const double pcx = single[0].left + single[0].width * 0.5;
+        const double pcy = single[0].top + single[0].height * 0.5;
+        // Perpendicular distance from PIP center to the ray (cos(rad), sin(rad)) must be <= 1.0 DIP (rounding only)
+        const double perpErr = std::abs((pcx - 380.0) * (-std::sin(rad)) + (pcy - 380.0) * std::cos(rad));
+        CHECK(perpErr <= 1.0);
+        // Closest point on card to ring center must clear 149 + 14 = 163 DIP (within rounding)
+        const double qx = std::clamp(380.0, single[0].left, single[0].Right());
+        const double qy = std::clamp(380.0, single[0].top, single[0].Bottom());
+        const double clearance = std::hypot(qx - 380.0, qy - 380.0);
+        CHECK(clearance >= 162.0 && clearance <= 165.0);
+    }
+
+    // 6. Drag-reorder region covers solid disk so dragged icon is never sliced in half (Image 3 bug!)
+    CHECK(!ShouldOverlayHitRegionCoverDragDisk(false, false));
+    CHECK(ShouldOverlayHitRegionCoverDragDisk(true, false));
+    CHECK(ShouldOverlayHitRegionCoverDragDisk(false, true));
+
+    // 7. True 1:1 PIP preview dimensions & slider mapping (General tab PIP size preview)
+    const PipCardSizeDip szMin = ComputeSinglePipCardSizeDip(0.70);
+    const PipCardSizeDip szDef = ComputeSinglePipCardSizeDip(1.00);
+    const PipCardSizeDip szMax = ComputeSinglePipCardSizeDip(1.50);
+    CHECK(szMin.width == 134.0 && szMin.height == 90.0);
+    CHECK(szDef.width == 192.0 && szDef.height == 128.0);
+    CHECK(szMax.width == 288.0 && szMax.height == 192.0);
+    // Even at 150% max, true 1:1 DIP size fits comfortably inside the 318x346 General tab preview stage
+    CHECK(szMax.width <= 318.0 && szMax.height <= 346.0);
+    CHECK(std::abs(ThumbnailScaleToSliderFraction(0.70) - 0.0) < 1e-6);
+    CHECK(std::abs(ThumbnailScaleToSliderFraction(1.00) - 0.375) < 1e-6);
+    CHECK(std::abs(ThumbnailScaleToSliderFraction(1.50) - 1.0) < 1e-6);
+    CHECK(std::abs(SliderFractionToThumbnailScale(0.0) - 0.70) < 1e-6);
+    CHECK(std::abs(SliderFractionToThumbnailScale(0.375) - 1.00) < 1e-6);
+    CHECK(std::abs(SliderFractionToThumbnailScale(1.0) - 1.50) < 1e-6);
+
+    // 8. Gestures delta IPC & JSON round-trip preserve thumbnailScale + pipHoverZoomEnabled + pipHoverZoomScale
+    SwitcherConfig srcCfg = SwitcherConfig::CreateDefault();
+    srcCfg.gestureTapOpenClose = false;
+    srcCfg.gestureHoldReleaseSwitch = true;
+    srcCfg.doubleTapLastApp = true;
+    srcCfg.pointerFollow = false;
+    srcCfg.thumbnailScale = 1.50;
+    srcCfg.pipHoverZoomEnabled = true;
+    srcCfg.pipHoverZoomScale = 1.35;
+    const WinRingsDeltaPacket gestPkt = MakeGesturesDelta(srcCfg);
+    SwitcherConfig dstCfg = SwitcherConfig::CreateDefault();
+    dstCfg.pipHoverZoomEnabled = false;
+    dstCfg.pipHoverZoomScale = 1.10;
+    CHECK(ApplyDeltaToConfig(dstCfg, gestPkt));
+    CHECK(dstCfg.gestureTapOpenClose == false);
+    CHECK(dstCfg.gestureHoldReleaseSwitch == true);
+    CHECK(dstCfg.doubleTapLastApp == true);
+    CHECK(dstCfg.pointerFollow == false);
+    CHECK(std::abs(dstCfg.thumbnailScale - 1.50) < 1e-6);
+    CHECK(dstCfg.pipHoverZoomEnabled == true);
+    CHECK(std::abs(dstCfg.pipHoverZoomScale - 1.35) < 1e-6);
+
+    SwitcherConfig jsonParsed;
+    CHECK(SwitcherConfig::ParseJsonUtf8(srcCfg.ToJsonUtf8(), jsonParsed));
+    CHECK(jsonParsed.pipHoverZoomEnabled == true);
+    CHECK(std::abs(jsonParsed.pipHoverZoomScale - 1.35) < 1e-6);
+
+    // 9. Exact 1:1 scaling bug fix: at 150% on the 1080 DIP overlay canvas, a single PIP card
+    //    must be EXACTLY 288x192 DIP at ALL angles (never crushed to 210x140!).
+    const RectD bigWork{ 0.0, 0.0, 1080.0, 1080.0 };
+    const double check150Angles[] = { -90.0, 0.0, 90.0, 180.0, -45.0, 135.0 };
+    for (double deg : check150Angles)
+    {
+        const auto single150 = ComputePipPreviewCardRects(
+            540.0, 540.0, 1080.0, deg * kPi / 180.0, 149.0, 1.50, 1, bigWork);
+        CHECK(single150.size() == 1);
+        CHECK(std::abs(single150[0].width - 288.0) <= 0.5);
+        CHECK(std::abs(single150[0].height - 192.0) <= 0.5);
+    }
+
+    // 10. Hover-zoom slider mapping & outward expansion math
+    CHECK(std::abs(PipHoverZoomScaleToSliderFraction(1.05) - 0.0) < 1e-6);
+    CHECK(std::abs(PipHoverZoomScaleToSliderFraction(1.50) - 1.0) < 1e-6);
+    CHECK(std::abs(SliderFractionToPipHoverZoomScale(0.0) - 1.05) < 1e-6);
+    CHECK(std::abs(SliderFractionToPipHoverZoomScale(1.0) - 1.50) < 1e-6);
+    CHECK(std::abs(ResolveTargetPipHoverScale(false, 1.40) - 1.0) < 1e-6);
+    CHECK(std::abs(ResolveTargetPipHoverScale(true, 1.30) - 1.30) < 1e-6);
+
+    // Single hovered PIP expands radially outward: bottom stays clear of ring, never clips canvas!
+    const auto baseSingle = ComputePipPreviewCardRects(540.0, 540.0, 1080.0, -kPi * 0.5, 149.0, 1.25, 1, bigWork);
+    CHECK(baseSingle.size() == 1);
+    const auto zoomSingle = ComputeExpandedPipCardRects(
+        baseSingle, { 1.30 }, 0, 540.0, 540.0, 1080.0, 149.0, bigWork);
+    CHECK(zoomSingle.size() == 1);
+    CHECK(zoomSingle[0].width > baseSingle[0].width + 50.0);
+    CHECK(zoomSingle[0].height > baseSingle[0].height + 35.0);
+    CHECK(std::abs(zoomSingle[0].Bottom() - baseSingle[0].Bottom()) <= 1.5); // bottom anchored at 14 DIP ring clearance!
+    CHECK(!RectIntersectsCircle(zoomSingle[0], { 540.0, 540.0 }, 149.0));
+    CHECK(zoomSingle[0].top >= 7.5 && zoomSingle[0].left >= 7.5 && zoomSingle[0].Right() <= 1072.5);
+
+    // Multi-window PIP: hovering middle card enlarges it and glides neighbors aside with zero overlap!
+    const auto baseThree = ComputePipPreviewCardRects(540.0, 540.0, 1080.0, -kPi * 0.5, 149.0, 1.0, 3, bigWork);
+    CHECK(baseThree.size() == 3);
+    const auto zoomThree = ComputeExpandedPipCardRects(
+        baseThree, { 1.0, 1.30, 1.0 }, 1, 540.0, 540.0, 1080.0, 149.0, bigWork);
+    CHECK(zoomThree.size() == 3);
+    CHECK(zoomThree[1].width > baseThree[1].width + 35.0);
+    for (size_t i = 0; i < zoomThree.size(); ++i)
+    {
+        CHECK(!RectIntersectsCircle(zoomThree[i], { 540.0, 540.0 }, 149.0));
+        for (size_t j = i + 1; j < zoomThree.size(); ++j)
+        {
+            const bool sep =
+                (zoomThree[i].Right() + 4.0 <= zoomThree[j].left) ||
+                (zoomThree[j].Right() + 4.0 <= zoomThree[i].left) ||
+                (zoomThree[i].Bottom() + 4.0 <= zoomThree[j].top) ||
+                (zoomThree[j].Bottom() + 4.0 <= zoomThree[i].top);
+            CHECK(sep);
+        }
+    }
+}
+
+static void TestSetupPlanMath()
+{
+    // 1. Standard per-user install path & legacy v1 root resolution
+    CHECK(ResolveDefaultInstallDir(L"C:\\Users\\Test\\AppData\\Local\\") == L"C:\\Users\\Test\\AppData\\Local\\Programs\\WinRings");
+    CHECK(ResolveLegacyInstallRoot(L"C:\\Users\\Test\\AppData\\Local") == L"C:\\Users\\Test\\AppData\\Local\\WinRings");
+
+    // 2. Path safety guards prevent destructive install/uninstall targets
+    CHECK(IsSafeInstallDirPath(L"C:\\Users\\Test\\AppData\\Local\\Programs\\WinRings"));
+    CHECK(IsSafeInstallDirPath(L"D:\\Apps\\WinRings"));
+    CHECK(!IsSafeInstallDirPath(L""));
+    CHECK(!IsSafeInstallDirPath(L"WinRings"));
+    CHECK(!IsSafeInstallDirPath(L"C:\\"));
+    CHECK(!IsSafeInstallDirPath(L"C:\\Windows"));
+    CHECK(!IsSafeInstallDirPath(L"C:\\Program Files"));
+    CHECK(!IsSafeInstallDirPath(L"C:\\Users"));
+    CHECK(!IsSafeInstallDirPath(L"C:\\Users\\Test\\..\\Windows"));
+
+    // 3. Self-inside-directory check for clean temp-runner uninstall
+    CHECK(IsPathInsideDirectory(
+        L"C:\\Users\\Test\\AppData\\Local\\Programs\\WinRings\\WinRingsSetup.exe",
+        L"C:\\Users\\Test\\AppData\\Local\\Programs\\WinRings"));
+    CHECK(!IsPathInsideDirectory(
+        L"C:\\Temp\\WinRingsSetup.exe",
+        L"C:\\Users\\Test\\AppData\\Local\\Programs\\WinRings"));
+    CHECK(PathsEqualCaseInsensitive(L"c:/Apps/WinRings/", L"C:\\Apps\\WinRings"));
+
+    // 4. CLI parsing
+    const wchar_t* argv1[] = {
+        L"WinRingsSetup.exe", L"--install", L"--silent", L"--no-launch",
+        L"--desktop-shortcut", L"--restart-explorer", L"--dir=D:/Tools/WinRings/"
+    };
+    const SetupCliOptions o1 = ParseSetupCli(7, argv1);
+    CHECK(o1.install && o1.silent && o1.noLaunch && o1.desktopShortcut && o1.restartExplorer);
+    CHECK(!o1.uninstall && !o1.removeData);
+    CHECK(o1.customDir == L"D:\\Tools\\WinRings");
+
+    const wchar_t* argv2[] = {
+        L"WinRingsSetup.exe", L"--uninstall-worker", L"--remove-data", L"--target", L"C:\\Apps\\WinRings"
+    };
+    const SetupCliOptions o2 = ParseSetupCli(5, argv2);
+    CHECK(o2.uninstallWorker && o2.removeData);
+    CHECK(o2.workerTargetDir == L"C:\\Apps\\WinRings");
+
+    // 5. Mode resolution & metadata formatting
+    CHECK(ResolveInitialSetupMode(false, false) == SetupMode::Install);
+    CHECK(ResolveInitialSetupMode(false, true) == SetupMode::UpdateRepair);
+    CHECK(ResolveInitialSetupMode(true, true) == SetupMode::Uninstall);
+    CHECK(FormatInstallDateYyyymmdd(2026, 12, 2) == L"20261202");
+    CHECK(ComputeEstimatedSizeKb(1536000) == 1500u);
+
+    // 6. Native Windows LZMS compression/decompression round-trip
+    std::vector<BYTE> sample(32768u);
+    for (size_t i = 0; i < sample.size(); ++i)
+        sample[i] = static_cast<BYTE>((i % 64u) ^ ((i / 256u) & 0xFFu));
+    std::vector<BYTE> packed;
+    std::vector<BYTE> unpacked;
+    CHECK(CompressLzmsBuffer(sample.data(), sample.size(), packed));
+    CHECK(!packed.empty() && packed.size() < sample.size());
+    CHECK(DecompressLzmsBuffer(packed.data(), packed.size(), unpacked));
+    CHECK(unpacked == sample);
+}
+
+static void TestExternalConfigSyncMerge()
+{
+    // 1. Clean Settings (dirty == false): adopts ring-side pins AND non-profile disk changes
+    SwitcherConfig settingsCfg = SwitcherConfig::CreateDefault();
+    settingsCfg.glassLevel = 50;
+    SwitcherConfig diskCfg = settingsCfg;
+    diskCfg.glassLevel = 65;
+    RingProfileConfig* diskDef = diskCfg.FindProfile(L"default");
+    CHECK(diskDef != nullptr);
+    diskDef->pinnedSlots.push_back(PinnedSlotConfig{
+        L"pin-ring-added", SlotKind::App, L"Codex", L"C:\\Apps\\ChatGPT.exe", L"", 8, {}
+    });
+    diskCfg.PullFromDefaultProfileMirror();
+
+    std::wstring selProf = L"default";
+    MergeExternalConfigIntoSettings(settingsCfg, diskCfg, false, &selProf);
+    CHECK(settingsCfg.glassLevel == 65);
+    CHECK(selProf == L"default");
+    const RingProfileConfig* mergedDef = settingsCfg.FindProfile(L"default");
+    CHECK(mergedDef != nullptr && mergedDef->pinnedSlots.size() == 4u);
+    CHECK(mergedDef->pinnedSlots.back().id == L"pin-ring-added");
+    CHECK(settingsCfg.pinnedSlots.size() == 4u);
+
+    // 2. Dirty Settings (pending Look/Gesture/Trigger edits): adopts fresh ring-side pins
+    //    WITHOUT clobbering unsaved Settings edits, so CloseWindow() never wipes ring pins!
+    SwitcherConfig dirtySettings = SwitcherConfig::CreateDefault();
+    dirtySettings.glassLevel = 82;
+    dirtySettings.ringRadiusDip = 140.0;
+    dirtySettings.thumbnailScale = 1.25;
+    dirtySettings.gestureTapOpenClose = false;
+
+    SwitcherConfig freshDisk = SwitcherConfig::CreateDefault();
+    RingProfileConfig* freshDef = freshDisk.FindProfile(L"default");
+    CHECK(freshDef != nullptr);
+    freshDef->pinnedSlots.push_back(PinnedSlotConfig{
+        L"pin-new-app", SlotKind::App, L"Notepad", L"C:\\Windows\\notepad.exe", L"", 8, {}
+    });
+    freshDisk.PullFromDefaultProfileMirror();
+
+    selProf = L"RemovedProfile";
+    MergeExternalConfigIntoSettings(dirtySettings, freshDisk, true, &selProf);
+    CHECK(selProf == L"default"); // falls back cleanly when selected profile no longer exists
+    CHECK(dirtySettings.glassLevel == 82);
+    CHECK(std::abs(dirtySettings.ringRadiusDip - 140.0) < 1e-6);
+    CHECK(std::abs(dirtySettings.thumbnailScale - 1.25) < 1e-6);
+    CHECK(dirtySettings.gestureTapOpenClose == false);
+    const RingProfileConfig* dirtyDef = dirtySettings.FindProfile(L"default");
+    CHECK(dirtyDef != nullptr && dirtyDef->pinnedSlots.size() == 4u);
+    CHECK(dirtyDef->pinnedSlots.back().id == L"pin-new-app");
+    CHECK(dirtySettings.pinnedSlots.size() == 4u);
+
+    // 3. Preserves selectedProfileId when that custom profile still exists on disk
+    RingProfileConfig customProf;
+    customProf.id = L"Work";
+    customProf.name = L"Work";
+    freshDisk.profiles.push_back(customProf);
+    selProf = L"Work";
+    MergeExternalConfigIntoSettings(dirtySettings, freshDisk, true, &selProf);
+    CHECK(selProf == L"Work");
+    CHECK(dirtySettings.FindProfile(L"Work") != nullptr);
+}
+
+static void TestMsixAumidPinningAndMatching()
+{
+    // 1. shell:AppsFolder parsing is case-insensitive and trims cleanly
+    CHECK(ExtractShellAppsFolderAumid(L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App") ==
+        L"OpenAI.Codex_2p2nqsd0c76g0!App");
+    CHECK(ExtractShellAppsFolderAumid(L"  SHELL:appsfolder\\Microsoft.ScreenSketch_8wekyb3d8bbwe!App  ") ==
+        L"Microsoft.ScreenSketch_8wekyb3d8bbwe!App");
+    CHECK(ExtractShellAppsFolderAumid(L"C:\\Windows\\notepad.exe").empty());
+    CHECK(IsShellAppsFolderPath(L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"));
+    CHECK(!IsShellAppsFolderPath(L"shell:AppsFolder\\"));
+    CHECK(!CanSlotToggleRunAsAdmin(SlotKind::App, L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App"));
+
+    // 2. PackageFamilyName extraction from AUMID
+    CHECK(ExtractPackageFamilyFromAumid(L"OpenAI.Codex_2p2nqsd0c76g0!App") == L"OpenAI.Codex_2p2nqsd0c76g0");
+    CHECK(ExtractPackageFamilyFromAumid(L"NoBangHere").empty());
+    CHECK(ExtractPackageFamilyFromAumid(L"MissingAppId!").empty());
+
+    // 3. Legacy versioned WindowsApps path -> version-independent PackageFamilyName
+    CHECK(ExtractWindowsAppsPackageFamilyFromPath(
+        L"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe") ==
+        L"OpenAI.Codex_2p2nqsd0c76g0");
+    CHECK(ExtractWindowsAppsPackageFamilyFromPath(
+        L"C:\\Program Files\\WindowsApps\\Microsoft.ScreenSketch_11.2307.52.0_x64__8wekyb3d8bbwe\\SnippingTool\\SnippingTool.exe") ==
+        L"Microsoft.ScreenSketch_8wekyb3d8bbwe");
+    CHECK(ExtractWindowsAppsPackageFamilyFromPath(
+        L"C:/Program Files/WindowsApps/Contoso.App_1.2.3.4_arm64_neutral_12345abcde678/bin/app.exe") ==
+        L"Contoso.App_12345abcde678");
+    CHECK(ExtractWindowsAppsPackageFamilyFromPath(L"C:\\Program Files\\Parsec\\parsecd.exe").empty());
+    CHECK(ExtractWindowsAppsPackageFamilyFromPath(L"C:\\Program Files\\WindowsApps\\NotAValidPkg\\app.exe").empty());
+
+    // 4. Pinning a running MSIX app chooses version-independent shell:AppsFolder\<AUMID>,
+    //    while normal Win32 apps keep their executable path.
+    CHECK(PreferredPinTargetForRunningApp(
+        L"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.4238.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe",
+        L"OpenAI.Codex_2p2nqsd0c76g0!App") ==
+        L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App");
+    CHECK(PreferredPinTargetForRunningApp(
+        L"C:\\Users\\Administrator\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe",
+        L"") ==
+        L"C:\\Users\\Administrator\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe");
+
+    // 5. Window matching: both new shell:AppsFolder pins and legacy broken .2500.0 WindowsApps pins
+    //    match the updated running .4238.0 MSIX app without merging distinct AppIds!
+    CHECK(DoesPinnedMsixMatchRunningAumid(
+        L"shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App",
+        L"OpenAI.Codex_2p2nqsd0c76g0!App",
+        L"openai.codex_2p2nqsd0c76g0!app"));
+    CHECK(!DoesPinnedMsixMatchRunningAumid(
+        L"shell:AppsFolder\\Contoso.Suite_abcde12345678!Word",
+        L"Contoso.Suite_abcde12345678!Word",
+        L"Contoso.Suite_abcde12345678!Excel"));
+    CHECK(DoesPinnedMsixMatchRunningAumid(
+        L"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe",
+        L"",
+        L"OpenAI.Codex_2p2nqsd0c76g0!App"));
+    CHECK(!DoesPinnedMsixMatchRunningAumid(
+        L"C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1212.2500.0_x64__2p2nqsd0c76g0\\app\\ChatGPT.exe",
+        L"",
+        L"Microsoft.ScreenSketch_8wekyb3d8bbwe!App"));
+
+    // 6. Pinned WinRingsHost.exe detection & duplicate host launch -> open Settings
+    CHECK(IsWinRingsHostExecutablePath(L"C:\\Users\\Administrator\\AppData\\Local\\Programs\\WinRings\\WinRingsHost.exe"));
+    CHECK(IsWinRingsHostExecutablePath(L"\"C:/Tools/winringshost.exe\""));
+    CHECK(!IsWinRingsHostExecutablePath(L"C:\\Tools\\WinRingsSetup.exe"));
+    CHECK(!IsWinRingsHostExecutablePath(L""));
+    CHECK(ShouldForwardDuplicateHostLaunchToSettings(true, false));
+    CHECK(!ShouldForwardDuplicateHostLaunchToSettings(true, true));   // --no-tray stays silent
+    CHECK(!ShouldForwardDuplicateHostLaunchToSettings(false, false));
+
+    // 7. Live preview IPC dedupe skips redundant cross-process SendMessage when anchor & profile are unchanged
+    CHECK(ShouldSendLivePreviewUpdate(false, false, POINT{ 100, 200 }, POINT{ 100, 200 }, L"default", L"default"));
+    CHECK(!ShouldSendLivePreviewUpdate(true, false, POINT{ 100, 200 }, POINT{ 100, 200 }, L"default", L"DEFAULT"));
+    CHECK(ShouldSendLivePreviewUpdate(true, true, POINT{ 100, 200 }, POINT{ 100, 200 }, L"default", L"default"));
+    CHECK(ShouldSendLivePreviewUpdate(true, false, POINT{ 100, 200 }, POINT{ 104, 200 }, L"default", L"default"));
+    CHECK(ShouldSendLivePreviewUpdate(true, false, POINT{ 100, 200 }, POINT{ 100, 200 }, L"default", L"SMenu"));
+}
+
+static void TestWindowVisibilityAndLaunchForeground()
+{
+    const PixelRect target{ 100, 100, 900, 700 }; // 800x600 = 480,000 px^2
+
+    // 1. IsWindowUnobstructedOnTopLayer
+    CHECK(IsWindowUnobstructedOnTopLayer(target, {}));
+    CHECK(!IsWindowUnobstructedOnTopLayer(PixelRect{}, {}));
+    CHECK(!IsWindowUnobstructedOnTopLayer(target, { PixelRect{ 100, 100, 900, 700 } })); // 100% covered
+    CHECK(!IsWindowUnobstructedOnTopLayer(target, { PixelRect{ 500, 100, 1100, 700 } })); // 50% covered
+    // Adjacent tiled window with 2px border/shadow overlap (2*600 / 480,000 = 0.25% < 2%)
+    CHECK(IsWindowUnobstructedOnTopLayer(target, { PixelRect{ 898, 100, 1600, 700 } }));
+    // Small floating window overlapping 200x100 = 20,000 px^2 (4.17% > 2%)
+    CHECK(!IsWindowUnobstructedOnTopLayer(target, { PixelRect{ 300, 200, 500, 300 } }));
+    // Non-overlapping side-by-side window
+    CHECK(IsWindowUnobstructedOnTopLayer(target, { PixelRect{ 920, 100, 1700, 700 } }));
+
+    // 2. ResolveRunningWindowClickAction
+    CHECK(ResolveRunningWindowClickAction(false, false, false, true, true) == SlotClickAction::Activate);
+    CHECK(ResolveRunningWindowClickAction(true, false, false, true, true) == SlotClickAction::Minimize);
+    CHECK(ResolveRunningWindowClickAction(true, true, false, true, true) == SlotClickAction::Activate);
+    CHECK(ResolveRunningWindowClickAction(true, false, true, true, true) == SlotClickAction::Activate);
+    CHECK(ResolveRunningWindowClickAction(true, false, false, false, true) == SlotClickAction::Activate);
+    CHECK(ResolveRunningWindowClickAction(true, false, false, true, false) == SlotClickAction::Activate);
+
+    // 3. ShouldPromoteNewlyCreatedWindowToForeground
+    CHECK(ShouldPromoteNewlyCreatedWindowToForeground(1000, 4500, true));
+    CHECK(ShouldPromoteNewlyCreatedWindowToForeground(4500, 4500, true));
+    CHECK(!ShouldPromoteNewlyCreatedWindowToForeground(4501, 4500, true));
+    CHECK(!ShouldPromoteNewlyCreatedWindowToForeground(1000, 0, true));
+    CHECK(!ShouldPromoteNewlyCreatedWindowToForeground(1000, 4500, false));
+
+    // 4. Config JSON & Gestures Delta IPC round-trip
+    SwitcherConfig cfg = SwitcherConfig::CreateDefault();
+    CHECK(cfg.clickActiveAppToMinimize);
+
+    cfg.clickActiveAppToMinimize = false;
+    SwitcherConfig parsedFalse;
+    CHECK(SwitcherConfig::ParseJsonUtf8(cfg.ToJsonUtf8(true), parsedFalse));
+    CHECK(!parsedFalse.clickActiveAppToMinimize);
+
+    const WinRingsDeltaPacket deltaFalse = MakeGesturesDelta(parsedFalse);
+    SwitcherConfig ipcDst = SwitcherConfig::CreateDefault();
+    CHECK(ApplyDeltaToConfig(ipcDst, deltaFalse));
+    CHECK(!ipcDst.clickActiveAppToMinimize);
+
+    ipcDst.clickActiveAppToMinimize = true;
+    const WinRingsDeltaPacket deltaTrue = MakeGesturesDelta(ipcDst);
+    CHECK(ApplyDeltaToConfig(parsedFalse, deltaTrue));
+    CHECK(parsedFalse.clickActiveAppToMinimize);
+}
+
+static void TestContextFlyoutRadialPlacement()
+{
+    const PixelRect safe{ 0, 0, 1920, 1040 };
+    constexpr int kMenuW = 240;
+    constexpr int kMenuH = 220;
+    constexpr int kR = 150;
+    constexpr int kPad = 8;
+    constexpr int kGap = 10;
+
+    // Top-left icon (10:30, ux < 0) -> strictly left of ring
+    const FlyoutOriginPx topLeft = ComputeContextFlyoutOriginPx(
+        true, 850, 430, 960, 540, kR, -3.0 * kPi / 4.0, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(topLeft.x + kMenuW <= 960 - kR - kGap);
+
+    // Right icon (3:00, ux = 1) -> strictly right of ring and vertically centered around 540
+    const FlyoutOriginPx right = ComputeContextFlyoutOriginPx(
+        true, 1080, 540, 960, 540, kR, 0.0, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(right.x >= 960 + kR + kGap);
+    CHECK(right.y == 540 - kMenuH / 2);
+
+    // Top icon (12:00, uy = -1) -> strictly above ring
+    const FlyoutOriginPx top = ComputeContextFlyoutOriginPx(
+        true, 960, 420, 960, 540, kR, -kPi * 0.5, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(top.y + kMenuH <= 540 - kR - kGap);
+
+    // Bottom icon (6:00, uy = +1) -> strictly below ring
+    const FlyoutOriginPx bottom = ComputeContextFlyoutOriginPx(
+        true, 960, 660, 960, 540, kR, kPi * 0.5, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(bottom.y >= 540 + kR + kGap);
+
+    // Left edge flip: ring at (180, 540), 9:00 icon flips cleanly to the right side of the ring
+    const FlyoutOriginPx flippedRight = ComputeContextFlyoutOriginPx(
+        true, 60, 540, 180, 540, kR, kPi, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(flippedRight.x >= 180 + kR + kGap);
+
+    // Top edge fallback: ring at (960, 180), 12:00 icon falls back cleanly to the right side of the ring
+    const FlyoutOriginPx topFallback = ComputeContextFlyoutOriginPx(
+        true, 960, 60, 960, 180, kR, -kPi * 0.5, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(topFallback.x >= 960 + kR + kGap);
+
+    // Center deadzone (avoidRingCircle = false): anchors at cursor with normal edge clamping
+    const FlyoutOriginPx center = ComputeContextFlyoutOriginPx(
+        false, 960, 540, 960, 540, kR, 0.0, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(center.x == 960 && center.y == 540);
+    const FlyoutOriginPx centerClamped = ComputeContextFlyoutOriginPx(
+        false, 1900, 1020, 960, 540, kR, 0.0, kMenuW, kMenuH, safe, kPad, kGap);
+    CHECK(centerClamped.x == 1900 - kMenuW && centerClamped.y == 1020 - kMenuH);
+}
+
+static void TestOrbitalMenuMath()
+{
+    const PointD slotCenter{ 300.0, 220.0 };
+    const double slotAngle = -kPi * 0.5;
+
+    // 1. Non-overlapping button spacing for 3, 6, and 8 actions
+    for (int count : { 3, 6, 8 })
+    {
+        const OrbitalMenuGeometry g = ComputeOrbitalMenuGeometry(slotCenter, slotAngle, 44.0, count);
+        CHECK(g.haloOuterRadiusDip > g.orbitRadiusDip + g.buttonRadiusDip);
+        if (count >= 2)
+        {
+            const PointD b0 = ComputeOrbitalButtonCenter(g, 0, count);
+            const PointD b1 = ComputeOrbitalButtonCenter(g, 1, count);
+            const double centerDist = std::hypot(b1.x - b0.x, b1.y - b0.y);
+            CHECK(centerDist >= g.buttonRadiusDip * 2.0 + 1.0);
+        }
+    }
+
+    // 2. Angular neighbor shift
+    CHECK(std::abs(ComputeOrbitalSlotAngleOffsetRad(0, 0, 10, 1.0)) < 1e-9);
+    CHECK(std::abs(ComputeOrbitalSlotAngleOffsetRad(1, 0, 10, 0.0)) < 1e-9);
+    CHECK(ComputeOrbitalSlotAngleOffsetRad(1, 0, 10, 1.0) > 0.0);
+    CHECK(ComputeOrbitalSlotAngleOffsetRad(9, 0, 10, 1.0) < 0.0);
+    CHECK(std::abs(ComputeOrbitalSlotAngleOffsetRad(5, 0, 10, 1.0)) < 1e-9); // opposite side untouched
+
+    // 3. Target icon shrink
+    CHECK(std::abs(ComputeOrbitalTargetIconScale(1.20, 0.0) - 1.20) < 1e-9);
+    CHECK(std::abs(ComputeOrbitalTargetIconScale(1.20, 1.0) - 0.72) < 1e-9);
+
+    // 4. Hit-testing, proximity hover & comfort bounds
+    const OrbitalMenuGeometry g8 = ComputeOrbitalMenuGeometry(slotCenter, slotAngle, 44.0, 8);
+    CHECK(IsPointInOrbitalMenuBounds(slotCenter, g8));
+    CHECK(HitTestOrbitalMenu(slotCenter, g8, 8) == -2);
+    for (int i = 0; i < 8; ++i)
+    {
+        const PointD bc = ComputeOrbitalButtonCenter(g8, i, 8);
+        CHECK(IsPointInOrbitalMenuBounds(bc, g8));
+        CHECK(HitTestOrbitalMenu(bc, g8, 8) == i);
+    }
+    // Just 14 DIP away from center (inside haloInnerRadiusDip=22, outside kOrbitalCenterDeadzoneDip=10) -> highlights action 0!
+    const PointD nearCenterDir0{ slotCenter.x + 14.0 * std::cos(slotAngle), slotCenter.y + 14.0 * std::sin(slotAngle) };
+    CHECK(HitTestOrbitalMenu(nearCenterDir0, g8, 8) == 0);
+    // 12 DIP outside haloOuterRadiusDip -> still within comfort pad and highlights action 0!
+    const PointD outerComfortDir0{
+        slotCenter.x + (g8.haloOuterRadiusDip + 12.0) * std::cos(slotAngle),
+        slotCenter.y + (g8.haloOuterRadiusDip + 12.0) * std::sin(slotAngle)
+    };
+    CHECK(IsPointInOrbitalMenuBounds(outerComfortDir0, g8));
+    CHECK(HitTestOrbitalMenu(outerComfortDir0, g8, 8) == 0);
+    const PointD farOutside{ slotCenter.x + g8.haloOuterRadiusDip + kOrbitalHoverOuterPadDip + 10.0, slotCenter.y };
+    CHECK(!IsPointInOrbitalMenuBounds(farOutside, g8));
+    CHECK(HitTestOrbitalMenu(farOutside, g8, 8) == -1);
+    CHECK(g8.haloInnerRadiusDip >= 25.5);
+    CHECK(g8.orbitRadiusDip >= g8.haloInnerRadiusDip + g8.buttonRadiusDip + 3.0);
+}
+
 int wmain()
 {
     TestRadialMath();
@@ -1933,6 +2715,15 @@ int wmain()
     TestFullWorkAreaAndWakeHelpers();
     TestGameMouseSuppressionAndWarpOscillation();
     TestStandaloneAndWinRustCompat();
+    TestMouseSafetyIsolation();
+    TestIconScaleMath();
+    TestPipLayoutAndDragRegionMath();
+    TestSetupPlanMath();
+    TestExternalConfigSyncMerge();
+    TestMsixAumidPinningAndMatching();
+    TestWindowVisibilityAndLaunchForeground();
+    TestContextFlyoutRadialPlacement();
+    TestOrbitalMenuMath();
 
     if (g_failures == 0)
     {

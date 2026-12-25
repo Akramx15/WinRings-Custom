@@ -58,6 +58,11 @@ namespace winrings
         uint8_t gestureHoldReleaseSwitch = 1;
         uint8_t doubleTapLastApp = 1;
         uint8_t pointerFollow = 1;
+        uint8_t pipHoverZoomEnabled = 1;
+        uint8_t clickActiveAppToMinimize = 1;
+        uint8_t reserved1[2]{};
+        double thumbnailScale = 1.0;
+        double pipHoverZoomScale = 1.25;
 
         // Triggers array
         uint32_t triggerCount = 0;
@@ -108,6 +113,10 @@ namespace winrings
         pkt.gestureHoldReleaseSwitch = cfg.gestureHoldReleaseSwitch ? 1 : 0;
         pkt.doubleTapLastApp = cfg.doubleTapLastApp ? 1 : 0;
         pkt.pointerFollow = cfg.pointerFollow ? 1 : 0;
+        pkt.pipHoverZoomEnabled = cfg.pipHoverZoomEnabled ? 1 : 0;
+        pkt.clickActiveAppToMinimize = cfg.clickActiveAppToMinimize ? 1 : 0;
+        pkt.thumbnailScale = std::clamp(cfg.thumbnailScale, 0.70, 1.50);
+        pkt.pipHoverZoomScale = std::clamp(cfg.pipHoverZoomScale, 1.05, 1.50);
         return pkt;
     }
 
@@ -195,6 +204,12 @@ namespace winrings
             cfg.gestureHoldReleaseSwitch = (pkt.gestureHoldReleaseSwitch != 0);
             cfg.doubleTapLastApp = (pkt.doubleTapLastApp != 0);
             cfg.pointerFollow = (pkt.pointerFollow != 0);
+            cfg.pipHoverZoomEnabled = (pkt.pipHoverZoomEnabled != 0);
+            cfg.clickActiveAppToMinimize = (pkt.clickActiveAppToMinimize != 0);
+            if (pkt.thumbnailScale >= 0.5 && pkt.thumbnailScale <= 2.0)
+                cfg.thumbnailScale = std::clamp(pkt.thumbnailScale, 0.70, 1.50);
+            if (pkt.pipHoverZoomScale >= 1.0 && pkt.pipHoverZoomScale <= 2.0)
+                cfg.pipHoverZoomScale = std::clamp(pkt.pipHoverZoomScale, 1.05, 1.50);
             return true;
 
         case DeltaOp::SetTriggers:
@@ -278,5 +293,25 @@ namespace winrings
         if (eff.autoWindowsAccent)
             eff.accentColor = QueryWindowsAccentHex(eff.accentColor);
         return eff;
+    }
+
+    inline void MergeExternalConfigIntoSettings(
+        SwitcherConfig& settingsCfg,
+        const SwitcherConfig& diskCfg,
+        bool preservePendingSettingsEdits,
+        std::wstring* selectedProfileId = nullptr)
+    {
+        if (!preservePendingSettingsEdits)
+        {
+            settingsCfg = diskCfg;
+        }
+        else
+        {
+            settingsCfg.profiles = diskCfg.profiles;
+            settingsCfg.PullFromDefaultProfileMirror();
+        }
+
+        if (selectedProfileId && !settingsCfg.FindProfile(*selectedProfileId))
+            *selectedProfileId = L"default";
     }
 } // namespace winrings

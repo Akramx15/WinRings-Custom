@@ -72,7 +72,7 @@ Write-Host '==> [1/4] Building WinRingsTests.exe'
 $bat1 = @"
 @echo off
 call "$vcvars" >nul || exit /b 1
-cl $cflags /Fo"$root\build\obj\tests\\" "$root\src\shared\WinRingsConfig.cpp" "$root\tests\WinRingsTests.cpp" /link /SUBSYSTEM:CONSOLE $lflags /OUT:"$root\build\tests\WinRingsTests.exe" user32.lib advapi32.lib shell32.lib ole32.lib || exit /b 1
+cl $cflags /Fo"$root\build\obj\tests\\" "$root\src\shared\WinRingsConfig.cpp" "$root\tests\WinRingsTests.cpp" /link /SUBSYSTEM:CONSOLE $lflags /OUT:"$root\build\tests\WinRingsTests.exe" user32.lib advapi32.lib shell32.lib ole32.lib cabinet.lib || exit /b 1
 "@
 Invoke-VcBat $bat1 'tests'
 
@@ -115,18 +115,69 @@ cl $cflags /Fo"$root\build\obj\host\\" "$root\src\shared\WinRingsConfig.cpp" "$r
 "@
 Invoke-VcBat $bat3 'host'
 
-Write-Host '==> [4/4] Generating SHA-256 payload manifest & building WinRingsSetup.exe'
-$hashHost  = (Get-FileHash -Algorithm SHA256 "$root\build\bin\WinRingsHost.exe").Hash.ToLowerInvariant()
-$hashShell = (Get-FileHash -Algorithm SHA256 "$root\build\bin\WinRingsShell.dll").Hash.ToLowerInvariant()
+Write-Host '==> [4/4] Compressing payloads (LZMS), generating SHA-256 manifest & building WinRingsSetup.exe'
+if (-not ('WinRingsLzmsPacker' -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinRingsLzmsPacker {
+    private const uint COMPRESS_ALGORITHM_LZMS = 5;
+    [DllImport("cabinet.dll", SetLastError = true)]
+    private static extern bool CreateCompressor(uint alg, IntPtr alloc, out IntPtr handle);
+    [DllImport("cabinet.dll", SetLastError = true)]
+    private static extern bool Compress(IntPtr handle, byte[] src, UIntPtr srcLen, byte[] dst, UIntPtr dstCap, out UIntPtr outLen);
+    [DllImport("cabinet.dll", SetLastError = true)]
+    private static extern bool CloseCompressor(IntPtr handle);
+
+    public static byte[] CompressFile(string inputPath, string outputPath) {
+        byte[] raw = System.IO.File.ReadAllBytes(inputPath);
+        IntPtr h;
+        if (!CreateCompressor(COMPRESS_ALGORITHM_LZMS, IntPtr.Zero, out h))
+            throw new InvalidOperationException("CreateCompressor(LZMS) failed: " + Marshal.GetLastWin32Error());
+        try {
+            UIntPtr needed;
+            Compress(h, raw, (UIntPtr)raw.Length, null, UIntPtr.Zero, out needed);
+            if (needed == UIntPtr.Zero)
+                throw new InvalidOperationException("LZMS size query returned 0");
+            byte[] dst = new byte[(int)needed];
+            UIntPtr actual;
+            if (!Compress(h, raw, (UIntPtr)raw.Length, dst, needed, out actual))
+                throw new InvalidOperationException("Compress(LZMS) failed: " + Marshal.GetLastWin32Error());
+            Array.Resize(ref dst, (int)actual);
+            System.IO.File.WriteAllBytes(outputPath, dst);
+            return dst;
+        } finally {
+            CloseCompressor(h);
+        }
+    }
+}
+"@
+}
+
+$hostBinPath  = "$root\build\bin\WinRingsHost.exe"
+$shellBinPath = "$root\build\bin\WinRingsShell.dll"
+$sizeHost  = (Get-Item $hostBinPath).Length
+$sizeShell = (Get-Item $shellBinPath).Length
+$hashHost  = (Get-FileHash -Algorithm SHA256 $hostBinPath).Hash.ToLowerInvariant()
+$hashShell = (Get-FileHash -Algorithm SHA256 $shellBinPath).Hash.ToLowerInvariant()
+$packedHost  = [WinRingsLzmsPacker]::CompressFile($hostBinPath,  "$root\build\gen\WinRingsHost.exe.lzms")
+$packedShell = [WinRingsLzmsPacker]::CompressFile($shellBinPath, "$root\build\gen\WinRingsShell.dll.lzms")
+Write-Host ("  LZMS Host:  {0:N0} -> {1:N0} bytes ({2:N1}%)" -f $sizeHost, $packedHost.Length, (100.0 * $packedHost.Length / $sizeHost))
+Write-Host ("  LZMS Shell: {0:N0} -> {1:N0} bytes ({2:N1}%)" -f $sizeShell, $packedShell.Length, (100.0 * $packedShell.Length / $sizeShell))
 
 $header = @"
 #pragma once
 
+#include <cstdint>
+
 #define IDR_PAYLOAD_HOST  101
 #define IDR_PAYLOAD_SHELL 102
+#define IDR_SETUP_LOGO    201
 
 inline constexpr wchar_t kHashWinRingsHost[]  = L"$hashHost";
 inline constexpr wchar_t kHashWinRingsShell[] = L"$hashShell";
+inline constexpr uint64_t kSizeWinRingsHost   = ${sizeHost}ull;
+inline constexpr uint64_t kSizeWinRingsShell  = ${sizeShell}ull;
 "@
 [System.IO.File]::WriteAllText("$root\build\gen\payload_hashes.h", $header, [System.Text.Encoding]::UTF8)
 
@@ -134,7 +185,7 @@ $bat4 = @"
 @echo off
 call "$vcvars" >nul || exit /b 1
 rc /nologo /fo "$root\build\obj\setup\WinRingsSetup.res" "$root\src\setup\WinRingsSetup.rc" || exit /b 1
-cl $cflags /Fo"$root\build\obj\setup\\" "$root\src\setup\WinRingsSetup.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$root\src\setup\WinRingsSetup.manifest" $lflags /OUT:"$root\build\bin\WinRingsSetup.exe" "$root\build\obj\setup\WinRingsSetup.res" bcrypt.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib dwmapi.lib uxtheme.lib user32.lib gdi32.lib advapi32.lib || exit /b 1
+cl $cflags /Fo"$root\build\obj\setup\\" "$root\src\setup\WinRingsSetup.cpp" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"$root\src\setup\WinRingsSetup.manifest" $lflags /OUT:"$root\build\bin\WinRingsSetup.exe" "$root\build\obj\setup\WinRingsSetup.res" cabinet.lib bcrypt.lib d2d1.lib dwrite.lib windowscodecs.lib comctl32.lib shell32.lib shlwapi.lib ole32.lib dwmapi.lib uxtheme.lib user32.lib gdi32.lib advapi32.lib || exit /b 1
 "@
 Invoke-VcBat $bat4 'setup'
 

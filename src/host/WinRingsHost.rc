@@ -1,6 +1,7 @@
 #include <Windows.h>
 #include "../shared/WinRingsIdentity.h"
 
+1 ICON "winrings_app.ico"
 201 RCDATA "winrings_logo.png"
 
 VS_VERSION_INFO VERSIONINFO

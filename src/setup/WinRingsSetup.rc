@@ -1,8 +1,9 @@
 #include <Windows.h>
 #include "../shared/WinRingsIdentity.h"
 
-101 RCDATA "..\\..\\build\\bin\\WinRingsHost.exe"
-102 RCDATA "..\\..\\build\\bin\\WinRingsShell.dll"
+101 RCDATA "..\\..\\build\\gen\\WinRingsHost.exe.lzms"
+102 RCDATA "..\\..\\build\\gen\\WinRingsShell.dll.lzms"
+201 RCDATA "..\\host\\winrings_logo.png"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION WINRINGS_PRODUCT_VERSION_MAJOR,WINRINGS_PRODUCT_VERSION_MINOR,WINRINGS_PRODUCT_VERSION_PATCH,WINRINGS_PRODUCT_VERSION_BUILD

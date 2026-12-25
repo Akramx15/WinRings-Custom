@@ -61,19 +61,10 @@ Tests live `explorer.exe` injection, `--status` state bit reporting (`ring=1 xam
 
 ## 4. Runtime Diagnostics (`%APPDATA%\WinRings\shell_diag.log`)
 
-Both `WinRingsHost.exe` and `WinRingsShell.dll` write timestamped diagnostic telemetry to:
-```text
-%APPDATA%\WinRings\shell_diag.log
-```
-
-Example healthy log sequence:
-```text
-[TopBarHook] PE OK (base=0x... TS=0xA4EA993A SOI=0x002FC000) sigs=[1,1,1,1]
-[TopBarHook] Install SUCCEEDED (4/4 zero-WinRT hooks patched)
-[TopBarHook] SystemTray.dll PositionOverflowWindow hook installed (base=0x...)
-[TopBarHook] Captured pITrayUI=0x... origSizeDip=48 origStuckPlace=3 origTrayState=0x2
-[TopBarHook] Apply(en=1 top=1 dip=30 allMon=1 ok=1) edge:3->1 dip:48->30 rect:(0,1032,1920,1080)->(0,0,1920,30) work:(0,0,1920,1080)->(0,30,1920,1080) vis=1
-[XamlCtrl] First taskbar/tray XAML attach! role=TaskbarFrame name=TaskbarFrame type=Taskbar.TaskbarFrame
-[XamlCtrl] Applied(en=1 top=1 h=30 bd=0) total=46 bits=0xF [HostG=1 TbF=1 TbRG=1 TrayF=1 TrayG=1 TrayI=18 Rep=2 App=7 Start=1 Srch=1 TV=1 Wdg=1 BgF=2 BgS=2 NCB=1 CCB=1 Time=1 Date=1]
-[TopBarHook] Repositioned tray popup hwnd=0x... from (1682,-124 148x124) to (1682,34) below top bar (barBottom=30)
-```
+| Artifact | Path | Purpose |
+| :--- | :--- | :--- |
+| **User Config** | `%APPDATA%\WinRings\config.json` & `profiles\*.json` | JSON v6 global settings + standalone per-profile pin files (`SwitcherConfig`) |
+| **Favicon Cache** | `%APPDATA%\WinRings\icons\` | Cached website icons downloaded async by `SlotModel::FetchFaviconAsync` |
+| **Diagnostic Log** | `%APPDATA%\WinRings\shell_diag.log` | Host/shell handshake, trigger, DWM/backdrop activation, and error telemetry |
+| **Safety Lock Registry** | `HKCU\Software\WinRings\HostSafety` | `CrashGuard` crash timestamps & `InjectionDisabled` flag (cleared via `--reset-safety`) |
+| **Installed Binaries** | `%LOCALAPPDATA%\WinRings\v4.2.0.0\` | `Deploy-WinRings.ps1` target installation folder (`WinRingsSetup.exe` targets `%LOCALAPPDATA%\Programs\WinRings\`) |
